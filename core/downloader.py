@@ -76,15 +76,19 @@ def setup_ffmpeg():
         return False
 
 def setup_model(model_name="large-v3-turbo"):
-    # This function uses faster-whisper's builtin download function
+    """モデルを models/<model_name>/ にローカルフォルダ形式で直接ダウンロードする。
+    Transcriber と build.py はこのフォルダ (model.bin を含む) を直接読み込む。
+    HFキャッシュ形式 (models--*) は Windows で本体が重複するため使用しない。"""
     try:
-        from faster_whisper import download_model
+        from faster_whisper.utils import download_model
         app_dir = get_app_dir()
-        models_dir = os.path.join(app_dir, "models")
-        os.makedirs(models_dir, exist_ok=True)
-        
-        print(f"Downloading model {model_name} to {models_dir}...")
-        download_model(model_name, output_dir=os.path.join(models_dir, model_name))
+        model_dir = os.path.join(app_dir, "models", model_name)
+        os.makedirs(model_dir, exist_ok=True)
+
+        print(f"Downloading model {model_name} to {model_dir}...")
+        download_model(model_name, output_dir=model_dir)
+        if not os.path.isfile(os.path.join(model_dir, "model.bin")):
+            raise FileNotFoundError(f"model.bin not found in {model_dir}")
         print("Model downloaded successfully.")
         return True
     except Exception as e:

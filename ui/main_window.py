@@ -35,6 +35,7 @@ class TranscriptionThread(QThread):
             transcriber = Transcriber(self.mode, models_dir, app_dir, ffmpeg_path, enable_speculative=self.enable_speculative)
             
             total_files = len(self.files)
+            failed_files = []
             for idx, file_path in enumerate(self.files):
                 if not self.is_running:
                     self.log_signal.emit("Process cancelled.")
@@ -55,6 +56,7 @@ class TranscriptionThread(QThread):
                     enable_filler=self.options['enable_filler'],
                     enable_punc=self.options['enable_punc'],
                     enable_replace=self.options['enable_replace'],
+                    enable_diarization=self.options['enable_diarization'],
                     progress_callback=progress_cb
                 )
                 
@@ -62,10 +64,14 @@ class TranscriptionThread(QThread):
                     self.progress_signal.emit(100)
                     self.log_signal.emit(f"Completed: {os.path.basename(file_path)}")
                 else:
+                    failed_files.append(os.path.basename(file_path))
                     self.log_signal.emit(f"Failed: {os.path.basename(file_path)}")
-                    
+
             if self.is_running:
-                self.finished_signal.emit(True, "All files processed successfully.")
+                if failed_files:
+                    self.finished_signal.emit(False, "失敗したファイル:\n" + "\n".join(failed_files))
+                else:
+                    self.finished_signal.emit(True, "All files processed successfully.")
                 
         except Exception as e:
             logger.error(f"Thread error: {e}", exc_info=True)
@@ -172,13 +178,16 @@ class MainWindow(QMainWindow):
         self.chk_punc = QCheckBox("句読点補正")
         self.chk_replace = QCheckBox("カスタム置換 (replacement_dict.txt)")
         self.chk_speculative = QCheckBox("推論支援 (Speculative Decoding) - 高速化")
+        self.chk_diarization = QCheckBox("話者分離 (発言者の識別)")
         self.chk_replace.setChecked(True)
         self.chk_speculative.setChecked(True)
         self.chk_speculative.setToolTip("Assistantモデル(tiny)を使用して、largeモデルの推論を高速化します。")
+        self.chk_diarization.setToolTip("発言者が複数人いる場合に、発言者を [SPEAKER_xx] として識別して文字起こし結果に付与します（ローカルのWeSpeakerモデルを使用するため、処理時間が多少延びます）。")
         opt_layout.addWidget(self.chk_filler)
         opt_layout.addWidget(self.chk_punc)
         opt_layout.addWidget(self.chk_replace)
         opt_layout.addWidget(self.chk_speculative)
+        opt_layout.addWidget(self.chk_diarization)
         opt_layout.addStretch()
         
         output_layout.addLayout(out_dir_layout)
@@ -367,7 +376,8 @@ class MainWindow(QMainWindow):
             'enable_filler': self.chk_filler.isChecked(),
             'enable_punc': self.chk_punc.isChecked(),
             'enable_replace': self.chk_replace.isChecked(),
-            'enable_speculative': self.chk_speculative.isChecked()
+            'enable_speculative': self.chk_speculative.isChecked(),
+            'enable_diarization': self.chk_diarization.isChecked()
         }
         
         self.worker_thread = TranscriptionThread(self.files_to_process, out_dir, mode, formats, opts)

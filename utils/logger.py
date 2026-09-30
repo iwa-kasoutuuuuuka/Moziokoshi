@@ -7,7 +7,7 @@ def get_app_dir():
     if getattr(sys, 'frozen', False):
         return os.path.dirname(sys.executable)
     else:
-        return os.path.dirname(os.path.abspath(__file__)).replace('\\utils', '').replace('/utils', '')
+        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 class LogSignal(QObject):
     log_msg = Signal(str)

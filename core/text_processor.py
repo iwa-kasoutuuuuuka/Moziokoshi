@@ -1,6 +1,5 @@
 import os
 import re
-from numba import njit
 
 def load_filler_dict(app_dir):
     filler_path = os.path.join(app_dir, 'filler_dict.txt')
@@ -15,6 +14,7 @@ def load_filler_dict(app_dir):
 
 from numba import njit
 import numpy as np
+
 
 @njit(cache=True)
 def _numba_trie_match(text_chars, trie_data, trie_is_end):
@@ -35,7 +35,7 @@ def _numba_trie_match(text_chars, trie_data, trie_is_end):
             char_code = text_chars[curr_i]
             # シンプルな文字コードマッチング（ハッシュ計算なしのO(1)アクセス）
             # trie_dataは [state, char_code] -> next_state の2D配列
-            if char_code < 0 or char_code >= 10000: # 簡易的な制限
+            if char_code < 0 or char_code >= trie_data.shape[1]: # 簡易的な制限
                 break
             
             next_state = trie_data[state, char_code]
@@ -67,7 +67,7 @@ def remove_fillers(text, fillers):
     max_char = max(char_map.values()) if char_map else 0
     
     # 最大文字コードが大きすぎる場合はフォールバック
-    if max_char > 10000:
+    if max_char > 65535:
         # 以前のトライ木実装（Python）を使用
         return _remove_fillers_python(text, fillers)
         
@@ -99,7 +99,7 @@ def remove_fillers(text, fillers):
             result.append(text[i])
             
     res_str = "".join(result)
-    res_str = re.sub(r' +', ' ', res_str).strip()
+    res_str = re.sub(r' +', ' ', res_str).strip().lstrip('、，, ')  # 除去後に先頭に残った読点も除去
     return res_str
 
 def _remove_fillers_python(text, fillers):
@@ -128,7 +128,7 @@ def _remove_fillers_python(text, fillers):
             result.append(text[i])
             i += 1
     res_str = "".join(result)
-    res_str = re.sub(r' +', ' ', res_str).strip()
+    res_str = re.sub(r' +', ' ', res_str).strip().lstrip('、，, ')  # 除去後に先頭に残った読点も除去
     return res_str
 
 def add_punctuation(text):
@@ -137,8 +137,9 @@ def add_punctuation(text):
         
     text = text.strip()
     # If the text does not end with punctuation, add a period
+    # (英語など末尾がASCII文字の場合は '.'、日本語の場合は '。')
     if not text.endswith(('。', '！', '？', '.', '!', '?')):
-        text += '。'
+        text += '.' if text[-1].isascii() else '。'
         
     # Optional: simple heuristic for commas.
     # We leave deeper structural commas to the model, but we can fix obvious gaps.
@@ -156,7 +157,7 @@ def load_replacement_dict(app_dir):
                     continue
                 parts = line.strip().split(',')
                 if len(parts) >= 2:
-                    replacements[parts[0]] = parts[1]
+                    replacements[parts[0].strip()] = parts[1].strip()
     return replacements
 
 def replace_terms(text, replacement_dict):
@@ -205,20 +206,28 @@ def replace_terms(text, replacement_dict):
             
     return "".join(result)
 
-def process_text(text, app_dir, enable_filler_removal=False, enable_punctuation=False, enable_replacement=True):
-    processed = text
+def process_text(text, app_dir, enable_filler_removal=False, enable_punctuation=False, enable_replacement=True,
+                 fillers=None, replacement_dict=None):
+    """テキスト後処理を適用する。
     
-    # 1. Custom Term Replacement (置換)
+    fillers / replacement_dict を渡すと辞書ファイルの再読み込みをスキップし、
+    事前読み込み済みのオブジェクトを直接使用する（パフォーマンス最適化）。
+    """
+    processed = text
+
+    # 1. Filler Removal (除去)
+    # 置換より先に行う。置換を先にすると「えーっと」が置換辞書の「えー」で部分的に消され、
+    # 「っと」だけが残ってフィラー辞書の最長一致が効かなくなるため。
+    if enable_filler_removal:
+        filler_list = fillers if fillers is not None else load_filler_dict(app_dir)
+        processed = remove_fillers(processed, filler_list)
+
+    # 2. Custom Term Replacement (置換)
     if enable_replacement:
-        rep_dict = load_replacement_dict(app_dir)
+        rep_dict = replacement_dict if replacement_dict is not None else load_replacement_dict(app_dir)
         if rep_dict:
             processed = replace_terms(processed, rep_dict)
-        
-    # 2. Filler Removal (除去)
-    if enable_filler_removal:
-        fillers = load_filler_dict(app_dir)
-        processed = remove_fillers(processed, fillers)
-        
+
     # 3. Punctuation (句読点)
     if enable_punctuation:
         processed = add_punctuation(processed)

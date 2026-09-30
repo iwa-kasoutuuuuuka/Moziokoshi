@@ -18,21 +18,22 @@ def verify_features():
     output_dir = os.path.join(app_dir, 'verification_output')
     os.makedirs(output_dir, exist_ok=True)
     
-    # Test cases: (enable_filler, enable_punc, formats)
+    # Test cases: (enable_filler, enable_punc, formats, enable_diarization)
     test_cases = [
-        (True, True, ['txt', 'srt', 'vtt', 'timestamp_txt']),
-        (False, False, ['txt'])
+        (True, True, ['txt', 'srt', 'vtt', 'timestamp_txt'], True),
+        (False, False, ['txt'], False)
     ]
     
-    for i, (filler, punc, formats) in enumerate(test_cases):
-        print(f"\nTest Case {i+1}: filler={filler}, punc={punc}, formats={formats}")
+    for i, (filler, punc, formats, diarization) in enumerate(test_cases):
+        print(f"\nTest Case {i+1}: filler={filler}, punc={punc}, formats={formats}, diarization={diarization}")
         success = transcriber.transcribe_file(
             file_path=file_path,
             output_dir=output_dir,
             formats=formats,
             lang='ja',
             enable_filler=filler,
-            enable_punc=punc
+            enable_punc=punc,
+            enable_diarization=diarization
         )
         
         if success:

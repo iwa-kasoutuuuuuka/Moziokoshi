@@ -69,3 +69,6 @@ verification_output/
 log.txt
 # Old versions
 ‹Œ/
+
+# Binaries
+ffmpeg/
