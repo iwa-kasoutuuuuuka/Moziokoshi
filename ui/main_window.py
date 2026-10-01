@@ -2,7 +2,7 @@ import os
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
     QLabel, QFileDialog, QGroupBox, QRadioButton, QCheckBox, 
-    QTextEdit, QProgressBar, QLineEdit, QButtonGroup, QMessageBox
+    QTextEdit, QProgressBar, QLineEdit, QButtonGroup, QMessageBox, QTabWidget
 )
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
@@ -13,8 +13,9 @@ from utils.logger import logger, gui_log_signal
 class TranscriptionThread(QThread):
     progress_signal = Signal(int)
     log_signal = Signal(str)
+    segment_signal = Signal(str) # 文字起こし済みセグメント(リアルタイム表示用)
     finished_signal = Signal(bool, str) # success, message
-    
+
     def __init__(self, files, output_dir, mode, formats, options):
         super().__init__()
         self.files = files
@@ -24,6 +25,7 @@ class TranscriptionThread(QThread):
         self.options = options
         self.enable_speculative = options.get('enable_speculative', True)
         self.is_running = True
+        self.was_cancelled = False
 
     def run(self):
         try:
@@ -39,9 +41,11 @@ class TranscriptionThread(QThread):
             for idx, file_path in enumerate(self.files):
                 if not self.is_running:
                     self.log_signal.emit("Process cancelled.")
+                    self.was_cancelled = True
                     break
-                    
+
                 self.log_signal.emit(f"Processing ({idx+1}/{total_files}): {os.path.basename(file_path)}")
+                self.segment_signal.emit(f"\n=== {os.path.basename(file_path)} ===")
                 self.progress_signal.emit(0) # Reset progress for new file
                 
                 def progress_cb(pct):
@@ -57,7 +61,8 @@ class TranscriptionThread(QThread):
                     enable_punc=self.options['enable_punc'],
                     enable_replace=self.options['enable_replace'],
                     enable_diarization=self.options['enable_diarization'],
-                    progress_callback=progress_cb
+                    progress_callback=progress_cb,
+                    segment_callback=self.segment_signal.emit
                 )
                 
                 if success:
@@ -67,11 +72,14 @@ class TranscriptionThread(QThread):
                     failed_files.append(os.path.basename(file_path))
                     self.log_signal.emit(f"Failed: {os.path.basename(file_path)}")
 
-            if self.is_running:
-                if failed_files:
-                    self.finished_signal.emit(False, "失敗したファイル:\n" + "\n".join(failed_files))
-                else:
-                    self.finished_signal.emit(True, "All files processed successfully.")
+            # キャンセル時も必ず完了通知を出す（出さないとUIのボタンが無効のままになる）
+            if self.was_cancelled or not self.is_running:
+                self.was_cancelled = True
+                self.finished_signal.emit(False, "処理を中止しました。")
+            elif failed_files:
+                self.finished_signal.emit(False, "失敗したファイル:\n" + "\n".join(failed_files))
+            else:
+                self.finished_signal.emit(True, "All files processed successfully.")
                 
         except Exception as e:
             logger.error(f"Thread error: {e}", exc_info=True)
@@ -230,17 +238,31 @@ class MainWindow(QMainWindow):
         self.btn_exec.setMinimumHeight(40)
         self.btn_exec.clicked.connect(self.start_processing)
         exec_layout.addWidget(self.btn_exec)
-        
+
+        self.btn_cancel = QPushButton("中止")
+        self.btn_cancel.setMinimumHeight(40)
+        self.btn_cancel.setToolTip("現在処理中のファイルが終わった時点で中止します（以降のファイルは処理しません）。")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self.cancel_processing)
+        exec_layout.addWidget(self.btn_cancel)
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setValue(0)
-        
+
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
-        
+
+        # 文字起こし結果のリアルタイムプレビュー
+        self.result_text = QTextEdit()
+        self.result_text.setReadOnly(True)
+
+        self.output_tabs = QTabWidget()
+        self.output_tabs.addTab(self.log_text, "ログ")
+        self.output_tabs.addTab(self.result_text, "文字起こし結果")
+
         main_layout.addLayout(exec_layout)
         main_layout.addWidget(self.progress_bar)
-        main_layout.addWidget(QLabel("ログ:"))
-        main_layout.addWidget(self.log_text)
+        main_layout.addWidget(self.output_tabs)
         
         self.setCentralWidget(central_widget)
 
@@ -287,6 +309,18 @@ class MainWindow(QMainWindow):
         # Scroll to bottom
         scrollbar = self.log_text.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
+
+    def append_result(self, text):
+        self.result_text.append(text)
+        scrollbar = self.result_text.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def cancel_processing(self):
+        if self.worker_thread and self.worker_thread.isRunning():
+            self.worker_thread.stop()
+            self.btn_cancel.setEnabled(False)
+            self.btn_cancel.setText("中止中...")
+            logger.info("Cancel requested. Stopping after the current file...")
 
     def select_files(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -369,7 +403,11 @@ class MainWindow(QMainWindow):
 
         self.btn_exec.setEnabled(False)
         self.btn_exec.setText("処理中...")
-        
+        self.btn_cancel.setEnabled(True)
+        self.btn_cancel.setText("中止")
+        self.result_text.clear()
+        self.progress_bar.setValue(0)
+
         mode = self.get_selected_mode()
         opts = {
             'lang': 'ja' if self.rdo_ja.isChecked() else 'en',
@@ -383,15 +421,21 @@ class MainWindow(QMainWindow):
         self.worker_thread = TranscriptionThread(self.files_to_process, out_dir, mode, formats, opts)
         self.worker_thread.progress_signal.connect(self.progress_bar.setValue)
         self.worker_thread.log_signal.connect(lambda m: logger.info(m))
+        self.worker_thread.segment_signal.connect(self.append_result)
         self.worker_thread.finished_signal.connect(self.on_processing_finished)
         self.worker_thread.start()
 
     def on_processing_finished(self, success, msg):
         self.btn_exec.setEnabled(True)
         self.btn_exec.setText("文字起こし開始")
-        self.progress_bar.setValue(100)
-        
-        if success:
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setText("中止")
+        cancelled = bool(self.worker_thread and self.worker_thread.was_cancelled)
+        self.progress_bar.setValue(0 if cancelled else 100)
+
+        if cancelled:
+            QMessageBox.information(self, "中止", "処理を中止しました。完了済みのファイルの結果は出力先に保存されています。")
+        elif success:
             QMessageBox.information(self, "完了", "すべての処理が完了しました！")
             # Clear inputs
             self.files_to_process = []

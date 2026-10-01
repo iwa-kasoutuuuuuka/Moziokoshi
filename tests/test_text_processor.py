@@ -1,0 +1,107 @@
+import pytest
+from core.text_processor import (
+    add_punctuation, load_filler_dict, load_replacement_dict,
+    process_text, remove_fillers, replace_terms,
+)
+
+FILLERS = ['えー', 'あのー', 'えーっと', 'まあ', 'なんか']
+
+
+class TestRemoveFillers:
+    def test_removes_simple_filler(self):
+        assert remove_fillers('あのー今日は晴れです', FILLERS) == '今日は晴れです'
+
+    def test_longest_match_wins(self):
+        # 「えー」より「えーっと」を優先して丸ごと除去する
+        assert remove_fillers('えーっと今日は', FILLERS) == '今日は'
+
+    def test_leading_comma_is_stripped(self):
+        assert remove_fillers('えーっと、今日は', FILLERS) == '今日は'
+
+    def test_no_fillers_returns_text_unchanged(self):
+        assert remove_fillers('今日は晴れです', FILLERS) == '今日は晴れです'
+
+    @pytest.mark.parametrize('text', ['', None])
+    def test_empty_text(self, text):
+        assert remove_fillers(text, FILLERS) == text
+
+    def test_empty_filler_list(self):
+        assert remove_fillers('えー今日は', []) == 'えー今日は'
+
+    def test_filler_with_large_codepoint_falls_back(self):
+        # BMP外の文字(絵文字)を含む辞書でも例外にならずPython実装で処理される
+        assert remove_fillers('😀今日は', ['😀']) == '今日は'
+
+
+class TestAddPunctuation:
+    def test_japanese_gets_maru(self):
+        assert add_punctuation('今日は晴れです') == '今日は晴れです。'
+
+    def test_english_gets_period(self):
+        assert add_punctuation('Hello world') == 'Hello world.'
+
+    @pytest.mark.parametrize('text', ['終わり。', '本当！', '本当？', 'Done.', 'Wow!', 'Really?'])
+    def test_existing_punctuation_is_kept(self, text):
+        assert add_punctuation(text) == text
+
+    def test_strips_whitespace(self):
+        assert add_punctuation('  こんにちは  ') == 'こんにちは。'
+
+    @pytest.mark.parametrize('text', ['', None])
+    def test_empty(self, text):
+        assert add_punctuation(text) == text
+
+
+class TestReplaceTerms:
+    def test_basic_replacement(self):
+        assert replace_terms('テニスをする', {'テニス': 'Tennis'}) == 'Tennisをする'
+
+    def test_longest_match_preferred(self):
+        d = {'文字': 'moji', '文字起こし': 'MoziOkoshi'}
+        assert replace_terms('文字起こしと文字', d) == 'MoziOkoshiとmoji'
+
+    def test_replace_with_empty_string(self):
+        assert replace_terms('えー今日は', {'えー': ''}) == '今日は'
+
+    def test_empty_dict_or_text(self):
+        assert replace_terms('abc', {}) == 'abc'
+        assert replace_terms('', {'a': 'b'}) == ''
+
+
+class TestDictionaryLoading:
+    def test_load_replacement_dict(self, tmp_path):
+        (tmp_path / 'replacement_dict.txt').write_text(
+            '# コメント\n文字起こし, MoziOkoshi \nテニス,Tennis\n区切りなし\n', encoding='utf-8')
+        assert load_replacement_dict(str(tmp_path)) == {
+            '文字起こし': 'MoziOkoshi', 'テニス': 'Tennis'}
+
+    def test_load_filler_dict_skips_blank_lines(self, tmp_path):
+        (tmp_path / 'filler_dict.txt').write_text('えー\n\n  あのー  \n', encoding='utf-8')
+        assert load_filler_dict(str(tmp_path)) == ['えー', 'あのー']
+
+    def test_missing_files_return_empty(self, tmp_path):
+        assert load_filler_dict(str(tmp_path)) == []
+        assert load_replacement_dict(str(tmp_path)) == {}
+
+
+class TestProcessText:
+    def test_filler_removal_runs_before_replacement(self):
+        # 回帰テスト: 置換辞書の「えー」が先に効くと「えーっと」が「っと」になっていた
+        out = process_text('えーっと、今日は', '.', enable_filler_removal=True,
+                           enable_replacement=True, fillers=FILLERS,
+                           replacement_dict={'えー': ''})
+        assert out == '今日は'
+
+    def test_all_options(self):
+        out = process_text('あのー文字起こしのテスト', '.', enable_filler_removal=True,
+                           enable_punctuation=True, enable_replacement=True,
+                           fillers=FILLERS, replacement_dict={'文字起こし': 'MoziOkoshi'})
+        assert out == 'MoziOkoshiのテスト。'
+
+    def test_all_options_disabled(self):
+        assert process_text('えー今日は', '.', enable_replacement=False) == 'えー今日は'
+
+    def test_preloaded_dicts_skip_file_access(self, tmp_path):
+        # 辞書を渡した場合は app_dir にファイルが無くても動く
+        out = process_text('テニス', str(tmp_path), replacement_dict={'テニス': 'Tennis'})
+        assert out == 'Tennis'

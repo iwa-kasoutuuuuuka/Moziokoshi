@@ -91,6 +91,12 @@ def format_timestamp(seconds: float, separator: str = ","):
     h, m, s, ms = _format_time_numba(seconds)
     return f"{h:02d}:{m:02d}:{s:02d}{separator}{ms:03d}"
 
+def calc_progress(processed_sec, total_sec):
+    """処理済み秒数から進捗(0-99%)を返す。100%は全処理(話者分離・出力)完了後に呼び出し側が設定する。"""
+    if total_sec <= 0:
+        return 0
+    return max(0, min(99, int(processed_sec / total_sec * 100)))
+
 class Transcriber:
     def __init__(self, mode, model_dir, app_dir, ffmpeg_path, enable_speculative=True):
         self.mode = mode # 'large-v3-turbo', 'large-v3', 'medium'
@@ -253,6 +259,8 @@ class Transcriber:
             
         all_segments = []
         total_chunks = len(chunks)
+        total_sec = sum(len(c['data']) for c in chunks) / 16000.0  # 16kHzモノラル
+        last_pct = -1
         
         try:
             for i, chunk in enumerate(chunks):
@@ -305,8 +313,12 @@ class Transcriber:
                     if segment_callback:
                         segment_callback(text)
                     
-                if progress_callback:
-                    progress_callback(int((i + 1) / total_chunks * 100))
+                    # セグメントの終了時刻から進捗を算出（値が変わったときだけ通知）
+                    if progress_callback:
+                        pct = calc_progress(adjusted_segment["end"], total_sec)
+                        if pct != last_pct:
+                            last_pct = pct
+                            progress_callback(pct)
                     
                 # メモリ解放
                 gc.collect()
