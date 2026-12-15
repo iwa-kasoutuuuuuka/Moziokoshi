@@ -81,3 +81,40 @@ class TestExportResults:
         t = Transcriber.__new__(Transcriber)
         t._export_results('x.wav', str(tmp_path), ['txt'], 'en', SEGMENTS)
         assert os.listdir(tmp_path) == ['x_en.txt']
+
+
+class _Seg:
+    def __init__(self, start, end, text):
+        self.start, self.end, self.text = start, end, text
+
+
+class _FakeModel:
+    def transcribe(self, audio, **kwargs):
+        return (s for s in [_Seg(0, 1, 'いち'), _Seg(1, 2, 'に'), _Seg(2, 3, 'さん')]), None
+
+
+class TestCancel:
+    @pytest.fixture
+    def transcriber(self, tmp_path, monkeypatch):
+        import core.transcriber as mod
+        monkeypatch.setattr(mod, 'get_audio_chunks',
+                            lambda path, ffmpeg: [{'data': [0.0] * 48000, 'start_time': 0.0}])
+        t = Transcriber.__new__(Transcriber)
+        t.model, t.pipeline, t.assistant_model = _FakeModel(), None, None
+        t._speculative_supported = False
+        t.app_dir, t.ffmpeg_path = str(tmp_path), 'ffmpeg'
+        return t
+
+    def test_runs_to_completion_without_cancel(self, transcriber, tmp_path):
+        assert transcriber.transcribe_file('a.wav', str(tmp_path), ['txt'], enable_replace=False) is True
+        assert _read(tmp_path / 'a_ja.txt') == 'いち\nに\nさん\n'
+
+    def test_cancel_stops_mid_file_without_output(self, transcriber, tmp_path):
+        from core.transcriber import TranscriptionCancelled
+        seen = []
+        with pytest.raises(TranscriptionCancelled):
+            transcriber.transcribe_file('a.wav', str(tmp_path), ['txt'], enable_replace=False,
+                                        segment_callback=seen.append,
+                                        cancel_check=lambda: len(seen) >= 1)
+        assert seen == ['いち']
+        assert os.listdir(tmp_path) == []

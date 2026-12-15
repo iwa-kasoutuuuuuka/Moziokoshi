@@ -42,6 +42,8 @@ def build():
         
     # Pyinstaller command
     # We explicitly exclude heavy libraries to keep the build size small.
+    # 注意: sklearn / scipy は話者分離 (diarize.clustering) が import するため除外しないこと。
+    # 除外するとEXE版で話者分離が ModuleNotFoundError になり、話者タグが付かなくなる。
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
@@ -60,11 +62,9 @@ def build():
         "--exclude-module", "matplotlib",
         "--exclude-module", "cv2",
         "--exclude-module", "pandas",
-        "--exclude-module", "sklearn",
         "--exclude-module", "spacy",
         "--exclude-module", "paddle",
         "--exclude-module", "nltk",
-        "--exclude-module", "scipy",
         "main.py"
     ]
     

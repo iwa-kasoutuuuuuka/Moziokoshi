@@ -97,6 +97,17 @@ def calc_progress(processed_sec, total_sec):
         return 0
     return max(0, min(99, int(processed_sec / total_sec * 100)))
 
+def is_speculative_supported():
+    """インストール済みの faster-whisper が transcribe(assistant_model=...) に対応しているか。"""
+    try:
+        import inspect
+        return 'assistant_model' in inspect.signature(WhisperModel.transcribe).parameters
+    except Exception:
+        return False
+
+class TranscriptionCancelled(Exception):
+    """ユーザー操作により文字起こしが中止されたことを示す。"""
+
 class Transcriber:
     def __init__(self, mode, model_dir, app_dir, ffmpeg_path, enable_speculative=True):
         self.mode = mode # 'large-v3-turbo', 'large-v3', 'medium'
@@ -195,9 +206,7 @@ class Transcriber:
         self.assistant_model = None
         self._speculative_supported = False
         if self.enable_speculative and 'large' in self.mode:
-            import inspect
-            transcribe_params = inspect.signature(WhisperModel.transcribe).parameters
-            if 'assistant_model' in transcribe_params:
+            if is_speculative_supported():
                 logger.info("Loading assistant model (tiny) for speculative decoding...")
                 self.assistant_model = WhisperModel(self._resolve_model("tiny"), device=device, compute_type=compute_type, download_root=self.model_dir)
                 self._speculative_supported = True
@@ -243,7 +252,9 @@ class Transcriber:
             return 'unknown'
 
     def transcribe_file(self, file_path, output_dir, formats, lang='ja', enable_filler=False, enable_punc=False, 
-                       enable_replace=True, enable_diarization=False, progress_callback=None, segment_callback=None):
+                       enable_replace=True, enable_diarization=False, progress_callback=None, segment_callback=None,
+                       cancel_check=None):
+        """cancel_check が True を返すと TranscriptionCancelled を送出して中断する（結果は出力しない）。"""
         logger.info(f"Starting transcription for: {file_path}")
         if self.assistant_model and self._speculative_supported:
             logger.info("Speculative decoding is ENABLED.")
@@ -293,6 +304,10 @@ class Transcriber:
                     segments, info = self.model.transcribe(chunk_data, **transcribe_kwargs)
                 
                 for segment in segments:
+                    # segments はジェネレータなので、ここで抜ければ以降の推論は実行されない
+                    if cancel_check and cancel_check():
+                        raise TranscriptionCancelled()
+
                     # テキスト後処理（事前読み込み済みの辞書を使用）
                     text = process_text(
                         segment.text, self.app_dir,
@@ -323,8 +338,12 @@ class Transcriber:
                 # メモリ解放
                 gc.collect()
                     
+            if cancel_check and cancel_check():
+                raise TranscriptionCancelled()
+
             # 話者分離が有効な場合
             if enable_diarization:
+                tmp_wav = None
                 try:
                     logger.info("Running Speaker Diarization...")
                     import subprocess
@@ -355,12 +374,6 @@ class Transcriber:
                     # 話者分離を実行
                     diarization_result = diarize(tmp_wav)
                     diarization_segments = diarization_result.segments
-                    
-                    # 一時ファイルを削除
-                    try:
-                         os.unlink(tmp_wav)
-                    except Exception:
-                         pass
 
                     # 各文字起こしセグメントと話者分離セグメントを時間ベースでアライメント
                     if diarization_segments:
@@ -399,6 +412,13 @@ class Transcriber:
                         logger.warning("No speakers detected during diarization. Skipping alignment.")
                 except Exception as diarize_err:
                     logger.error(f"Speaker Diarization failed: {diarize_err}", exc_info=True)
+                finally:
+                    # 一時ファイルを削除 (FFmpegや話者分離が失敗した場合も残さない)
+                    if tmp_wav:
+                        try:
+                            os.unlink(tmp_wav)
+                        except Exception:
+                            pass
 
             # 結果をエクスポート
             self._export_results(file_path, output_dir, formats, lang, all_segments)

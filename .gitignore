@@ -68,7 +68,12 @@ test_output/
 verification_output/
 log.txt
 # Old versions
-‹Œ/
+æ—§/
 
 # Binaries
 ffmpeg/
+
+# Scratch outputs
+test_output_*/
+compile_error.txt
+error.log

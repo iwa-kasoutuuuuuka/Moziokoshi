@@ -1,11 +1,21 @@
 import os
 import re
 
+# Trie木の終端マーカー。文字列キー('#'等)にすると本文中の同じ文字と衝突するため、専用オブジェクトを使う
+_END = object()
+
+def _cleanup_after_removal(text):
+    # フィラー除去後に残った連続スペース・連続読点(「、えー、」→「、、」)・先頭の読点を整理する
+    text = re.sub(r' +', ' ', text)
+    text = re.sub(r'([、，,])\s*[、，,]+', r'\1', text)
+    return text.strip().lstrip('、，, ')
+
 def load_filler_dict(app_dir):
     filler_path = os.path.join(app_dir, 'filler_dict.txt')
     fillers = []
     if os.path.exists(filler_path):
-        with open(filler_path, 'r', encoding='utf-8') as f:
+        # utf-8-sig: メモ帳等で「UTF-8 (BOM付き)」保存された辞書でも先頭行が壊れないようにする
+        with open(filler_path, 'r', encoding='utf-8-sig') as f:
             for line in f:
                 word = line.strip()
                 if word:
@@ -98,9 +108,7 @@ def remove_fillers(text, fillers):
         if m:
             result.append(text[i])
             
-    res_str = "".join(result)
-    res_str = re.sub(r' +', ' ', res_str).strip().lstrip('、，, ')  # 除去後に先頭に残った読点も除去
-    return res_str
+    return _cleanup_after_removal("".join(result))
 
 def _remove_fillers_python(text, fillers):
     # フォールバック用（以前のトライ木実装）
@@ -109,7 +117,7 @@ def _remove_fillers_python(text, fillers):
         node = trie
         for char in filler:
             node = node.setdefault(char, {})
-        node['#'] = True
+        node[_END] = True
     result = []
     i = 0
     n = len(text)
@@ -120,16 +128,14 @@ def _remove_fillers_python(text, fillers):
         while curr_i < n and text[curr_i] in node:
             node = node[text[curr_i]]
             curr_i += 1
-            if '#' in node:
+            if _END in node:
                 temp_match_len = curr_i - i
         if temp_match_len > 0:
             i += temp_match_len
         else:
             result.append(text[i])
             i += 1
-    res_str = "".join(result)
-    res_str = re.sub(r' +', ' ', res_str).strip().lstrip('、，, ')  # 除去後に先頭に残った読点も除去
-    return res_str
+    return _cleanup_after_removal("".join(result))
 
 def add_punctuation(text):
     if not text:
@@ -139,6 +145,10 @@ def add_punctuation(text):
     # If the text does not end with punctuation, add a period
     # (英語など末尾がASCII文字の場合は '.'、日本語の場合は '。')
     if not text.endswith(('。', '！', '？', '.', '!', '?')):
+        # 読点で終わっている場合は「、。」にならないよう読点を句点に置き換える
+        text = text.rstrip('、，, ')
+        if not text:
+            return text
         text += '.' if text[-1].isascii() else '。'
         
     # Optional: simple heuristic for commas.
@@ -151,12 +161,13 @@ def load_replacement_dict(app_dir):
     rep_path = os.path.join(app_dir, 'replacement_dict.txt')
     replacements = {}
     if os.path.exists(rep_path):
-        with open(rep_path, 'r', encoding='utf-8') as f:
+        with open(rep_path, 'r', encoding='utf-8-sig') as f:
             for line in f:
                 if line.startswith('#') or ',' not in line:
                     continue
                 parts = line.strip().split(',')
-                if len(parts) >= 2:
+                # 置換元が空の行(",xxx")は無視する
+                if len(parts) >= 2 and parts[0].strip():
                     replacements[parts[0].strip()] = parts[1].strip()
     return replacements
 
@@ -178,8 +189,7 @@ def replace_terms(text, replacement_dict):
         node = trie
         for char in filler:
             node = node.setdefault(char, {})
-        node['#'] = True
-        node['value'] = replacement_dict[filler]
+        node[_END] = replacement_dict[filler]
         
     result = []
     i = 0
@@ -193,9 +203,9 @@ def replace_terms(text, replacement_dict):
         while curr_i < n and text[curr_i] in node:
             node = node[text[curr_i]]
             curr_i += 1
-            if '#' in node:
+            if _END in node:
                 temp_match_len = curr_i - i
-                replacement_val = node['value']
+                replacement_val = node[_END]
         
         if temp_match_len > 0:
             result.append(replacement_val)

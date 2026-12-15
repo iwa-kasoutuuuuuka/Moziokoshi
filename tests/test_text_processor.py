@@ -18,6 +18,10 @@ class TestRemoveFillers:
     def test_leading_comma_is_stripped(self):
         assert remove_fillers('えーっと、今日は', FILLERS) == '今日は'
 
+    def test_duplicate_commas_are_collapsed(self):
+        # 回帰テスト: 文中のフィラーを除去すると「、、」が残っていた
+        assert remove_fillers('今日は、えー、晴れです', FILLERS) == '今日は、晴れです'
+
     def test_no_fillers_returns_text_unchanged(self):
         assert remove_fillers('今日は晴れです', FILLERS) == '今日は晴れです'
 
@@ -31,6 +35,10 @@ class TestRemoveFillers:
     def test_filler_with_large_codepoint_falls_back(self):
         # BMP外の文字(絵文字)を含む辞書でも例外にならずPython実装で処理される
         assert remove_fillers('😀今日は', ['😀']) == '今日は'
+
+    def test_fallback_handles_hash_in_text(self):
+        # 回帰テスト: 終端マーカー'#'が本文の'#'と衝突して TypeError になっていた
+        assert remove_fillers('😀#1', ['😀']) == '#1'
 
 
 class TestAddPunctuation:
@@ -46,6 +54,10 @@ class TestAddPunctuation:
 
     def test_strips_whitespace(self):
         assert add_punctuation('  こんにちは  ') == 'こんにちは。'
+
+    def test_trailing_comma_becomes_period(self):
+        assert add_punctuation('今日は晴れ、') == '今日は晴れ。'
+        assert add_punctuation('、') == ''
 
     @pytest.mark.parametrize('text', ['', None])
     def test_empty(self, text):
@@ -63,6 +75,11 @@ class TestReplaceTerms:
     def test_replace_with_empty_string(self):
         assert replace_terms('えー今日は', {'えー': ''}) == '今日は'
 
+    def test_hash_after_match_does_not_crash(self):
+        # 回帰テスト: 置換語の直後に'#'があると TypeError でスレッドごと落ちていた
+        assert replace_terms('テニス#1', {'テニス': 'Tennis'}) == 'Tennis#1'
+        assert replace_terms('C#とC', {'C': 'シー'}) == 'シー#とシー'
+
     def test_empty_dict_or_text(self):
         assert replace_terms('abc', {}) == 'abc'
         assert replace_terms('', {'a': 'b'}) == ''
@@ -78,6 +95,17 @@ class TestDictionaryLoading:
     def test_load_filler_dict_skips_blank_lines(self, tmp_path):
         (tmp_path / 'filler_dict.txt').write_text('えー\n\n  あのー  \n', encoding='utf-8')
         assert load_filler_dict(str(tmp_path)) == ['えー', 'あのー']
+
+    def test_bom_is_ignored(self, tmp_path):
+        # 「UTF-8 (BOM付き)」で保存された辞書でも先頭行が有効になる
+        (tmp_path / 'filler_dict.txt').write_text('えー\nあのー\n', encoding='utf-8-sig')
+        (tmp_path / 'replacement_dict.txt').write_text('テニス,Tennis\n', encoding='utf-8-sig')
+        assert load_filler_dict(str(tmp_path)) == ['えー', 'あのー']
+        assert load_replacement_dict(str(tmp_path)) == {'テニス': 'Tennis'}
+
+    def test_empty_replacement_key_is_skipped(self, tmp_path):
+        (tmp_path / 'replacement_dict.txt').write_text(',x\nテニス,Tennis\n', encoding='utf-8')
+        assert load_replacement_dict(str(tmp_path)) == {'テニス': 'Tennis'}
 
     def test_missing_files_return_empty(self, tmp_path):
         assert load_filler_dict(str(tmp_path)) == []

@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
-from core.transcriber import Transcriber, get_gpu_info
+from core.transcriber import Transcriber, TranscriptionCancelled, get_gpu_info, is_speculative_supported
 from core.downloader import get_ffmpeg_path, get_app_dir
 from utils.logger import logger, gui_log_signal
 
@@ -52,18 +52,24 @@ class TranscriptionThread(QThread):
                     if self.is_running:
                         self.progress_signal.emit(pct)
                         
-                success = transcriber.transcribe_file(
-                    file_path=file_path,
-                    output_dir=self.output_dir,
-                    formats=self.formats,
-                    lang='ja' if self.options['lang'] == 'ja' else 'en',
-                    enable_filler=self.options['enable_filler'],
-                    enable_punc=self.options['enable_punc'],
-                    enable_replace=self.options['enable_replace'],
-                    enable_diarization=self.options['enable_diarization'],
-                    progress_callback=progress_cb,
-                    segment_callback=self.segment_signal.emit
-                )
+                try:
+                    success = transcriber.transcribe_file(
+                        file_path=file_path,
+                        output_dir=self.output_dir,
+                        formats=self.formats,
+                        lang='ja' if self.options['lang'] == 'ja' else 'en',
+                        enable_filler=self.options['enable_filler'],
+                        enable_punc=self.options['enable_punc'],
+                        enable_replace=self.options['enable_replace'],
+                        enable_diarization=self.options['enable_diarization'],
+                        progress_callback=progress_cb,
+                        segment_callback=self.segment_signal.emit,
+                        cancel_check=lambda: not self.is_running
+                    )
+                except TranscriptionCancelled:
+                    self.log_signal.emit(f"Cancelled: {os.path.basename(file_path)}")
+                    self.was_cancelled = True
+                    break
                 
                 if success:
                     self.progress_signal.emit(100)
@@ -241,7 +247,7 @@ class MainWindow(QMainWindow):
 
         self.btn_cancel = QPushButton("中止")
         self.btn_cancel.setMinimumHeight(40)
-        self.btn_cancel.setToolTip("現在処理中のファイルが終わった時点で中止します（以降のファイルは処理しません）。")
+        self.btn_cancel.setToolTip("処理を中止します。処理中のファイルの結果は保存されません（完了済みのファイルは保存済みです）。")
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self.cancel_processing)
         exec_layout.addWidget(self.btn_cancel)
@@ -284,7 +290,13 @@ class MainWindow(QMainWindow):
             text += "CPU使用中 (GPUが見つからないかCUDAが利用できません)"
             
         self.lbl_gpu.setText(text)
-        
+
+        # 推論支援は faster-whisper 側が assistant_model に対応している場合のみ選択可能にする
+        if not is_speculative_supported():
+            self.chk_speculative.setChecked(False)
+            self.chk_speculative.setEnabled(False)
+            self.chk_speculative.setToolTip("インストールされている faster-whisper が推論支援 (assistant_model) に未対応のため使用できません。")
+
         # 2. FFmpeg / FFprobe Check
         ffmpeg_path = get_ffmpeg_path()
         ffprobe_path = ffmpeg_path.replace('ffmpeg.exe', 'ffprobe.exe')
@@ -320,7 +332,7 @@ class MainWindow(QMainWindow):
             self.worker_thread.stop()
             self.btn_cancel.setEnabled(False)
             self.btn_cancel.setText("中止中...")
-            logger.info("Cancel requested. Stopping after the current file...")
+            logger.info("Cancel requested. Stopping...")
 
     def select_files(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -418,7 +430,8 @@ class MainWindow(QMainWindow):
             'enable_diarization': self.chk_diarization.isChecked()
         }
         
-        self.worker_thread = TranscriptionThread(self.files_to_process, out_dir, mode, formats, opts)
+        # 処理中にファイルが追加されてもワーカー側のリストが変化しないようコピーを渡す
+        self.worker_thread = TranscriptionThread(list(self.files_to_process), out_dir, mode, formats, opts)
         self.worker_thread.progress_signal.connect(self.progress_bar.setValue)
         self.worker_thread.log_signal.connect(lambda m: logger.info(m))
         self.worker_thread.segment_signal.connect(self.append_result)
