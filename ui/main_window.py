@@ -3,7 +3,7 @@ import gc
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
     QLabel, QFileDialog, QGroupBox, QRadioButton, QCheckBox,
-    QTextEdit, QProgressBar, QLineEdit, QButtonGroup, QMessageBox, QTabWidget
+    QTextEdit, QProgressBar, QLineEdit, QButtonGroup, QMessageBox, QTabWidget, QComboBox
 )
 from PySide6.QtCore import QThread, Signal, QSettings
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
@@ -71,7 +71,8 @@ class TranscriptionThread(QThread):
                         enable_diarization=self.options['enable_diarization'],
                         progress_callback=progress_cb,
                         segment_callback=self.segment_signal.emit,
-                        cancel_check=lambda: not self.is_running
+                        cancel_check=lambda: not self.is_running,
+                        num_speakers=self.options.get('num_speakers')
                     )
                 except TranscriptionCancelled:
                     self.log_signal.emit(f"Cancelled: {os.path.basename(file_path)}")
@@ -217,6 +218,15 @@ class MainWindow(QMainWindow):
         opt_layout.addWidget(self.chk_replace)
         opt_layout.addWidget(self.chk_speculative)
         opt_layout.addWidget(self.chk_diarization)
+        # 話者数（話者分離ON時のみ有効）。分かっている場合は固定した方が精度が上がる
+        self.cmb_speakers = QComboBox()
+        self.cmb_speakers.addItem("話者数: 自動", None)
+        for n in range(2, 11):
+            self.cmb_speakers.addItem(f"話者数: {n}人", n)
+        self.cmb_speakers.setToolTip("話者分離で識別する人数。分かっている場合は指定すると精度が上がります。")
+        self.cmb_speakers.setEnabled(False)
+        self.chk_diarization.toggled.connect(self.cmb_speakers.setEnabled)
+        opt_layout.addWidget(self.cmb_speakers)
         opt_layout.addStretch()
         
         output_layout.addLayout(out_dir_layout)
@@ -311,6 +321,9 @@ class MainWindow(QMainWindow):
             for key, widget in self._setting_widgets().items():
                 if self.settings.contains(key):
                     widget.setChecked(self.settings.value(key, False, type=bool))
+            idx = self.settings.value('option/num_speakers_index', 0, type=int)
+            if 0 <= idx < self.cmb_speakers.count():
+                self.cmb_speakers.setCurrentIndex(idx)
         except Exception as e:
             logger.warning(f"Failed to load settings: {e}")
 
@@ -319,6 +332,7 @@ class MainWindow(QMainWindow):
             self.settings.setValue('out_dir', self.out_dir_edit.text())
             for key, widget in self._setting_widgets().items():
                 self.settings.setValue(key, widget.isChecked())
+            self.settings.setValue('option/num_speakers_index', self.cmb_speakers.currentIndex())
             self.settings.sync()
         except Exception as e:
             logger.warning(f"Failed to save settings: {e}")
@@ -477,7 +491,8 @@ class MainWindow(QMainWindow):
             'enable_punc': self.chk_punc.isChecked(),
             'enable_replace': self.chk_replace.isChecked(),
             'enable_speculative': self.chk_speculative.isChecked(),
-            'enable_diarization': self.chk_diarization.isChecked()
+            'enable_diarization': self.chk_diarization.isChecked(),
+            'num_speakers': self.cmb_speakers.currentData()
         }
         
         # モード等が前回と同じなら読み込み済みモデルを再利用する。違う場合は先に解放してVRAMを空ける

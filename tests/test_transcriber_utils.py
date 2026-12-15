@@ -203,3 +203,25 @@ class TestAutoLanguage:
         assert os.listdir(tmp_path) == ['a_en.txt']
         # 2つ目のチャンクは1つ目で判定した言語に揃える
         assert t.model.languages == [None, 'en']
+
+
+class TestAssignSpeakersByWord:
+    def test_segment_is_split_where_speaker_changes(self):
+        from core.transcriber import assign_speakers
+        diar = [_DSeg(0, 3, 'SPEAKER_00'), _DSeg(3, 6, 'SPEAKER_01')]
+        seg = {'start': 0, 'end': 6, 'text': 'こんにちは。はい。',
+               'words': [(0, 1, 'こんに'), (1, 2.5, 'ちは。'), (3.2, 4, 'は'), (4, 5, 'い。')]}
+        out = assign_speakers([seg], diar, postprocess=lambda t: t + '!')
+        assert out == [
+            {'start': 0, 'end': 2.5, 'text': '[SPEAKER_00] こんにちは。!'},
+            {'start': 3.2, 'end': 5, 'text': '[SPEAKER_01] はい。!'},
+        ]
+
+    def test_short_speaker_flicker_is_merged(self):
+        from core.transcriber import assign_speakers
+        # 2.0〜2.3秒だけ別の話者と判定されても、1秒未満なので直前の発言にまとめる
+        diar = [_DSeg(0, 2, 'A'), _DSeg(2, 2.3, 'B'), _DSeg(2.3, 4, 'A'), _DSeg(4, 7, 'C')]
+        seg = {'start': 0, 'end': 7, 'text': '',
+               'words': [(0, 1, 'あ'), (1, 2, 'い'), (2, 2.3, 'う'), (2.3, 4, 'え'), (4, 7, 'お')]}
+        out = assign_speakers([seg], diar)
+        assert [o['text'] for o in out] == ['[A] あいうえ', '[C] お']

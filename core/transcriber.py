@@ -81,24 +81,68 @@ def batch_size_for_vram(vram_gb):
         return 8
     return 0
 
-def assign_speakers(segments, diarization_segments):
-    """各文字起こしセグメントに、時間の重なりが最大の話者ラベルを付与する。
-    重なりが無い場合は中心時刻が最も近い話者セグメントを使う。"""
+MIN_SPEAKER_TURN_SEC = 1.0
+
+def _speaker_for(start, end, diarization_segments):
+    """時間の重なりが最大の話者を返す。重なりが無い場合は中心時刻が最も近い話者セグメントを使う。"""
+    best_speaker = "UNKNOWN"
+    max_overlap = 0.0
+    for d_seg in diarization_segments:
+        overlap = min(end, d_seg.end) - max(start, d_seg.start)
+        if overlap > max_overlap:
+            max_overlap = overlap
+            best_speaker = d_seg.speaker
+    if max_overlap == 0.0 and diarization_segments:
+        mid = (start + end) / 2.0
+        closest = min(diarization_segments, key=lambda s: abs((s.start + s.end) / 2.0 - mid))
+        best_speaker = closest.speaker
+    return best_speaker
+
+def assign_speakers(segments, diarization_segments, postprocess=None):
+    """文字起こしセグメントに話者ラベルを付与する。
+    セグメントに単語タイムスタンプ ("words") があれば単語ごとに話者を判定し、話者が変わる位置で
+    セグメントを分割する（1つのセグメントに複数人の発言が含まれる場合に対応するため）。
+    分割後のテキストには postprocess（フィラー除去・置換等）を適用する。"""
     aligned = []
     for t_seg in segments:
-        t_start, t_end = t_seg['start'], t_seg['end']
-        best_speaker = "UNKNOWN"
-        max_overlap = 0.0
-        for d_seg in diarization_segments:
-            overlap = min(t_end, d_seg.end) - max(t_start, d_seg.start)
-            if overlap > max_overlap:
-                max_overlap = overlap
-                best_speaker = d_seg.speaker
-        if max_overlap == 0.0 and diarization_segments:
-            t_mid = (t_start + t_end) / 2.0
-            closest = min(diarization_segments, key=lambda s: abs((s.start + s.end) / 2.0 - t_mid))
-            best_speaker = closest.speaker
-        aligned.append({"start": t_start, "end": t_end, "text": f"[{best_speaker}] {t_seg['text']}"})
+        words = t_seg.get('words')
+        if not words:
+            speaker = _speaker_for(t_seg['start'], t_seg['end'], diarization_segments)
+            aligned.append({"start": t_seg['start'], "end": t_seg['end'], "text": f"[{speaker}] {t_seg['text']}"})
+            continue
+
+        groups = []  # [話者, 開始, 終了, [単語...]]
+        for w_start, w_end, word in words:
+            speaker = _speaker_for(w_start, w_end, diarization_segments)
+            if groups and groups[-1][0] == speaker:
+                groups[-1][2] = w_end
+                groups[-1][3].append(word)
+            else:
+                groups.append([speaker, w_start, w_end, [word]])
+
+        # 1秒未満の細切れの話者区間は直前の区間にまとめる（単語の途中での話者の揺れを抑える）
+        merged = []
+        for group in groups:
+            if merged and group[2] - group[1] < MIN_SPEAKER_TURN_SEC:
+                merged[-1][2] = group[2]
+                merged[-1][3].extend(group[3])
+            elif merged and merged[-1][0] == group[0]:
+                merged[-1][2] = group[2]
+                merged[-1][3].extend(group[3])
+            else:
+                merged.append(group)
+        # 先頭が細切れの場合は次の区間にまとめる
+        if len(merged) > 1 and merged[0][2] - merged[0][1] < MIN_SPEAKER_TURN_SEC:
+            first = merged.pop(0)
+            merged[0][1] = first[1]
+            merged[0][3][:0] = first[3]
+
+        for speaker, g_start, g_end, group_words in merged:
+            text = "".join(group_words).strip()
+            if postprocess:
+                text = postprocess(text)
+            if text and text.strip():
+                aligned.append({"start": g_start, "end": g_end, "text": f"[{speaker}] {text.strip()}"})
     return aligned
 
 def write_wav_16k(path, audio):
@@ -277,8 +321,9 @@ class Transcriber:
 
     def transcribe_file(self, file_path, output_dir, formats, lang='ja', enable_filler=False, enable_punc=False, 
                        enable_replace=True, enable_diarization=False, progress_callback=None, segment_callback=None,
-                       cancel_check=None):
-        """cancel_check が True を返すと TranscriptionCancelled を送出して中断する（結果は出力しない）。"""
+                       cancel_check=None, num_speakers=None):
+        """cancel_check が True を返すと TranscriptionCancelled を送出して中断する（結果は出力しない）。
+        num_speakers を指定すると話者分離の話者数を固定する（None は自動推定）。"""
         logger.info(f"Starting transcription for: {file_path}")
         if self.assistant_model and self._speculative_supported:
             logger.info("Speculative decoding is ENABLED.")
@@ -291,6 +336,17 @@ class Transcriber:
         # 辞書をファイル単位で1回だけ読み込む（セグメントごとの再読み込みを回避）
         fillers = load_filler_dict(self.app_dir) if enable_filler else None
         rep_dict = load_replacement_dict(self.app_dir) if enable_replace else None
+
+        def postprocess(raw_text):
+            # テキスト後処理（事前読み込み済みの辞書を使用）
+            return process_text(
+                raw_text, self.app_dir,
+                enable_filler_removal=enable_filler,
+                enable_punctuation=enable_punc,
+                enable_replacement=enable_replace,
+                fillers=fillers,
+                replacement_dict=rep_dict
+            )
             
         all_segments = []
         total_chunks = len(chunks)
@@ -312,6 +368,8 @@ class Transcriber:
                     "condition_on_previous_text": False,
                     "vad_filter": True,  # 仕様: 無音区間でのハルシネーション防止のためVADを標準で有効化
                     "vad_parameters": dict(min_silence_duration_ms=500),
+                    # 話者分離時は単語単位で話者を割り当てるため、単語タイムスタンプを取得する
+                    "word_timestamps": enable_diarization,
                 }
                 if self.pipeline:
                     transcribe_kwargs["batch_size"] = self.batch_size
@@ -330,24 +388,20 @@ class Transcriber:
                     if cancel_check and cancel_check():
                         raise TranscriptionCancelled()
 
-                    # テキスト後処理（事前読み込み済みの辞書を使用）
-                    text = process_text(
-                        segment.text, self.app_dir,
-                        enable_filler_removal=enable_filler,
-                        enable_punctuation=enable_punc,
-                        enable_replacement=enable_replace,
-                        fillers=fillers,
-                        replacement_dict=rep_dict
-                    )
+                    text = postprocess(segment.text)
                     
                     seg_end = segment.end + time_offset
                     # フィラー除去などで空になったセグメントは出力しない（空の字幕が残るのを防ぐ）
                     if text and text.strip():
-                        all_segments.append({
+                        seg_dict = {
                             "start": segment.start + time_offset,
                             "end": seg_end,
                             "text": text
-                        })
+                        }
+                        if enable_diarization and getattr(segment, 'words', None):
+                            seg_dict["words"] = [(w.start + time_offset, w.end + time_offset, w.word)
+                                                 for w in segment.words]
+                        all_segments.append(seg_dict)
                         if segment_callback:
                             segment_callback(text)
 
@@ -378,13 +432,17 @@ class Transcriber:
                     write_wav_16k(tmp_wav, np.concatenate([c['data'] for c in chunks]))
 
                     # 話者分離を実行
-                    diarization_result = diarize(tmp_wav)
+                    if num_speakers:
+                        logger.info(f"Diarization with fixed speaker count: {num_speakers}")
+                        diarization_result = diarize(tmp_wav, num_speakers=num_speakers)
+                    else:
+                        diarization_result = diarize(tmp_wav)
                     diarization_segments = diarization_result.segments
 
                     # 各文字起こしセグメントと話者分離セグメントを時間ベースでアライメント
                     if diarization_segments:
                         logger.info("Aligning speaker labels with transcription segments...")
-                        all_segments = assign_speakers(all_segments, diarization_segments)
+                        all_segments = assign_speakers(all_segments, diarization_segments, postprocess=postprocess)
                         logger.info("Speaker alignment completed.")
                     else:
                         logger.warning("No speakers detected during diarization. Skipping alignment.")
