@@ -36,6 +36,17 @@ class TestRemoveFillers:
         # BMP外の文字(絵文字)を含む辞書でも例外にならずPython実装で処理される
         assert remove_fillers('😀今日は', ['😀']) == '今日は'
 
+    @pytest.mark.parametrize('text, expected', [
+        ('まあまあ良い', 'まあまあ良い'),             # 重ね言葉は単語として残す
+        ('そんなんかな', 'そんなんかな'),             # 単語の途中の「なんか」は消さない
+        ('まあ、今日は', '今日は'),                   # 文頭のフィラーは消す
+        ('今日は、なんか暑い', '今日は、暑い'),       # 読点直後のフィラーは消す
+        ('えーまあ今日は', '今日は'),                 # 直前のフィラーを消した位置も文頭扱い
+        ('今日はえー晴れ', '今日は晴れ'),             # 長音を含むフィラーは文中でも消す
+    ])
+    def test_word_boundary_rule(self, text, expected):
+        assert remove_fillers(text, FILLERS) == expected
+
     def test_fallback_handles_hash_in_text(self):
         # 回帰テスト: 終端マーカー'#'が本文の'#'と衝突して TypeError になっていた
         assert remove_fillers('😀#1', ['😀']) == '#1'

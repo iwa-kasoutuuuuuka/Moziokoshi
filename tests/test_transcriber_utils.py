@@ -118,3 +118,88 @@ class TestCancel:
                                         cancel_check=lambda: len(seen) >= 1)
         assert seen == ['いち']
         assert os.listdir(tmp_path) == []
+
+
+class TestEmptySegments:
+    def test_segment_emptied_by_filler_removal_is_dropped(self, tmp_path, monkeypatch):
+        import core.transcriber as mod
+
+        class Model:
+            def transcribe(self, audio, **kwargs):
+                return iter([_Seg(0, 1, 'えーっと'), _Seg(1, 2, '今日は')]), None
+
+        monkeypatch.setattr(mod, 'get_audio_chunks', lambda path, ffmpeg: [{'data': [0.0] * 32000, 'start_time': 0.0}])
+        (tmp_path / 'filler_dict.txt').write_text('えーっと' + chr(10), encoding='utf-8')
+        t = Transcriber.__new__(Transcriber)
+        t.model, t.pipeline, t.assistant_model = Model(), None, None
+        t._speculative_supported = False
+        t.app_dir, t.ffmpeg_path = str(tmp_path), 'ffmpeg'
+        out = tmp_path / 'out'
+        out.mkdir()
+        assert t.transcribe_file('a.wav', str(out), ['srt'], enable_filler=True, enable_replace=False)
+        assert _read(out / 'a_ja.srt') == '1' + chr(10) + '00:00:01,000 --> 00:00:02,000' + chr(10) + '今日は' + chr(10) * 2
+
+
+class TestBatchSize:
+    @pytest.mark.parametrize('vram, expected', [(4, 0), (7.9, 0), (8, 8), (11.9, 8), (12, 16), (24, 16)])
+    def test_by_vram(self, vram, expected):
+        from core.transcriber import batch_size_for_vram
+        assert batch_size_for_vram(vram) == expected
+
+
+class _DSeg:
+    def __init__(self, start, end, speaker):
+        self.start, self.end, self.speaker = start, end, speaker
+
+
+class TestAssignSpeakers:
+    def test_max_overlap_and_nearest(self):
+        from core.transcriber import assign_speakers
+        diar = [_DSeg(0, 5, 'SPEAKER_00'), _DSeg(5, 10, 'SPEAKER_01')]
+        segs = [
+            {'start': 0, 'end': 4, 'text': 'a'},     # 00 と完全に重なる
+            {'start': 4, 'end': 9, 'text': 'b'},     # 01 との重なりの方が大きい
+            {'start': 20, 'end': 21, 'text': 'c'},   # 重なり無し → 中心が近い 01
+        ]
+        assert [s['text'] for s in assign_speakers(segs, diar)] == [
+            '[SPEAKER_00] a', '[SPEAKER_01] b', '[SPEAKER_01] c']
+
+
+class TestWriteWav:
+    def test_roundtrip(self, tmp_path):
+        import wave
+        import numpy as np
+        from core.transcriber import write_wav_16k
+        path = str(tmp_path / 'x.wav')
+        write_wav_16k(path, np.array([0.0, 0.5, -0.5, 2.0], dtype=np.float32))
+        with wave.open(path) as w:
+            assert (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()) == (1, 2, 16000, 4)
+            data = np.frombuffer(w.readframes(4), dtype=np.int16)
+        assert list(data) == [0, 16383, -16383, 32767]   # 範囲外はクリップ
+
+
+class TestAutoLanguage:
+    def test_detected_language_used_for_filename(self, tmp_path, monkeypatch):
+        import core.transcriber as mod
+
+        class Info:
+            language, language_probability = 'en', 0.98
+
+        class Model:
+            def __init__(self):
+                self.languages = []
+
+            def transcribe(self, audio, **kwargs):
+                self.languages.append(kwargs['language'])
+                return iter([_Seg(0, 1, 'hello')]), Info()
+
+        monkeypatch.setattr(mod, 'get_audio_chunks', lambda path, ffmpeg: [
+            {'data': [0.0] * 16000, 'start_time': 0.0}, {'data': [0.0] * 16000, 'start_time': 1.0}])
+        t = Transcriber.__new__(Transcriber)
+        t.model, t.pipeline, t.assistant_model = Model(), None, None
+        t._speculative_supported = False
+        t.app_dir, t.ffmpeg_path = str(tmp_path), 'ffmpeg'
+        assert t.transcribe_file('a.wav', str(tmp_path), ['txt'], lang='auto', enable_replace=False)
+        assert os.listdir(tmp_path) == ['a_en.txt']
+        # 2つ目のチャンクは1つ目で判定した言語に揃える
+        assert t.model.languages == [None, 'en']

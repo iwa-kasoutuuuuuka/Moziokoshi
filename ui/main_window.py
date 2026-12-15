@@ -1,10 +1,11 @@
 import os
+import gc
 from PySide6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
-    QLabel, QFileDialog, QGroupBox, QRadioButton, QCheckBox, 
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
+    QLabel, QFileDialog, QGroupBox, QRadioButton, QCheckBox,
     QTextEdit, QProgressBar, QLineEdit, QButtonGroup, QMessageBox, QTabWidget
 )
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QThread, Signal, QSettings
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from core.transcriber import Transcriber, TranscriptionCancelled, get_gpu_info, is_speculative_supported
 from core.downloader import get_ffmpeg_path, get_app_dir
@@ -16,8 +17,10 @@ class TranscriptionThread(QThread):
     segment_signal = Signal(str) # 文字起こし済みセグメント(リアルタイム表示用)
     finished_signal = Signal(bool, str) # success, message
 
-    def __init__(self, files, output_dir, mode, formats, options):
+    def __init__(self, files, output_dir, mode, formats, options, transcriber=None):
         super().__init__()
+        # 前回の実行で読み込んだモデルを再利用する（None なら run() 内で新規に読み込む）
+        self.transcriber = transcriber
         self.files = files
         self.output_dir = output_dir
         self.mode = mode
@@ -33,9 +36,13 @@ class TranscriptionThread(QThread):
             ffmpeg_path = get_ffmpeg_path()
             models_dir = os.path.join(app_dir, 'models')
             
-            self.log_signal.emit("Transcriber initialization...")
-            transcriber = Transcriber(self.mode, models_dir, app_dir, ffmpeg_path, enable_speculative=self.enable_speculative)
-            
+            if self.transcriber is None:
+                self.log_signal.emit("Transcriber initialization...")
+                self.transcriber = Transcriber(self.mode, models_dir, app_dir, ffmpeg_path, enable_speculative=self.enable_speculative)
+            else:
+                self.log_signal.emit("Reusing loaded model.")
+            transcriber = self.transcriber
+
             total_files = len(self.files)
             failed_files = []
             for idx, file_path in enumerate(self.files):
@@ -57,7 +64,7 @@ class TranscriptionThread(QThread):
                         file_path=file_path,
                         output_dir=self.output_dir,
                         formats=self.formats,
-                        lang='ja' if self.options['lang'] == 'ja' else 'en',
+                        lang=self.options['lang'],
                         enable_filler=self.options['enable_filler'],
                         enable_punc=self.options['enable_punc'],
                         enable_replace=self.options['enable_replace'],
@@ -124,9 +131,14 @@ class MainWindow(QMainWindow):
         
         self.files_to_process = []
         self.worker_thread = None
-        
+        # 読み込み済みモデルのキャッシュ。(モード, 推論支援) が同じなら次回の実行で再利用する
+        self._transcriber = None
+        self._transcriber_key = None
+        self.settings = QSettings("MoziOkoshi", "MoziOkoshi Pro")
+
         self.init_ui()
         self.setup_signals()
+        self.load_settings()
         self.check_system()
 
     def init_ui(self):
@@ -182,9 +194,12 @@ class MainWindow(QMainWindow):
         lang_layout.addWidget(QLabel("言語:"))
         self.rdo_ja = QRadioButton("日本語")
         self.rdo_en = QRadioButton("英語")
+        self.rdo_auto = QRadioButton("自動判定")
+        self.rdo_auto.setToolTip("音声の言語を自動で判定します（出力ファイル名には判定した言語コードが付きます）。")
         self.rdo_ja.setChecked(True)
         lang_layout.addWidget(self.rdo_ja)
         lang_layout.addWidget(self.rdo_en)
+        lang_layout.addWidget(self.rdo_auto)
         lang_layout.addStretch()
         
         opt_layout = QHBoxLayout()
@@ -275,10 +290,43 @@ class MainWindow(QMainWindow):
     def setup_signals(self):
         gui_log_signal.log_msg.connect(self.append_log)
 
+    def _setting_widgets(self):
+        """保存対象のチェックボックス / ラジオボタン（QSettings のキー → ウィジェット）。"""
+        return {
+            'format/txt': self.chk_txt, 'format/srt': self.chk_srt,
+            'format/vtt': self.chk_vtt, 'format/timestamp_txt': self.chk_time_txt,
+            'lang/ja': self.rdo_ja, 'lang/en': self.rdo_en, 'lang/auto': self.rdo_auto,
+            'option/filler': self.chk_filler, 'option/punc': self.chk_punc,
+            'option/replace': self.chk_replace, 'option/speculative': self.chk_speculative,
+            'option/diarization': self.chk_diarization,
+            'mode/turbo': self.rdo_turbo, 'mode/high': self.rdo_high, 'mode/light': self.rdo_light,
+        }
+
+    def load_settings(self):
+        """前回終了時の出力先・形式・言語・オプション・モードを復元する（未保存の項目は初期値のまま）。"""
+        try:
+            out_dir = self.settings.value('out_dir', '', type=str)
+            if out_dir and os.path.isdir(out_dir):
+                self.out_dir_edit.setText(out_dir)
+            for key, widget in self._setting_widgets().items():
+                if self.settings.contains(key):
+                    widget.setChecked(self.settings.value(key, False, type=bool))
+        except Exception as e:
+            logger.warning(f"Failed to load settings: {e}")
+
+    def save_settings(self):
+        try:
+            self.settings.setValue('out_dir', self.out_dir_edit.text())
+            for key, widget in self._setting_widgets().items():
+                self.settings.setValue(key, widget.isChecked())
+            self.settings.sync()
+        except Exception as e:
+            logger.warning(f"Failed to save settings: {e}")
+
     def check_system(self):
         # 1. GPU Check
         use_gpu, vram, force_medium = get_gpu_info()
-        text = f"リソース状況: "
+        text = "リソース状況: "
         if use_gpu:
             text += f"GPU使用可能 (VRAM: {vram:.1f}GB)"
             if force_medium:
@@ -420,9 +468,11 @@ class MainWindow(QMainWindow):
         self.result_text.clear()
         self.progress_bar.setValue(0)
 
+        self.save_settings()
+
         mode = self.get_selected_mode()
         opts = {
-            'lang': 'ja' if self.rdo_ja.isChecked() else 'en',
+            'lang': 'auto' if self.rdo_auto.isChecked() else ('en' if self.rdo_en.isChecked() else 'ja'),
             'enable_filler': self.chk_filler.isChecked(),
             'enable_punc': self.chk_punc.isChecked(),
             'enable_replace': self.chk_replace.isChecked(),
@@ -430,8 +480,16 @@ class MainWindow(QMainWindow):
             'enable_diarization': self.chk_diarization.isChecked()
         }
         
+        # モード等が前回と同じなら読み込み済みモデルを再利用する。違う場合は先に解放してVRAMを空ける
+        key = (mode, opts['enable_speculative'])
+        if self._transcriber_key != key:
+            self._transcriber = None
+            self._transcriber_key = key
+            gc.collect()
+
         # 処理中にファイルが追加されてもワーカー側のリストが変化しないようコピーを渡す
-        self.worker_thread = TranscriptionThread(list(self.files_to_process), out_dir, mode, formats, opts)
+        self.worker_thread = TranscriptionThread(list(self.files_to_process), out_dir, mode, formats, opts,
+                                                 transcriber=self._transcriber)
         self.worker_thread.progress_signal.connect(self.progress_bar.setValue)
         self.worker_thread.log_signal.connect(lambda m: logger.info(m))
         self.worker_thread.segment_signal.connect(self.append_result)
@@ -444,7 +502,11 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.setText("中止")
         cancelled = bool(self.worker_thread and self.worker_thread.was_cancelled)
-        self.progress_bar.setValue(0 if cancelled else 100)
+        # 失敗時に100%表示にならないよう、成功時のみ100%にする
+        self.progress_bar.setValue(100 if success else 0)
+        if self.worker_thread is not None:
+            # 読み込んだモデルを次回の実行で再利用できるよう保持する
+            self._transcriber = self.worker_thread.transcriber
 
         if cancelled:
             QMessageBox.information(self, "中止", "処理を中止しました。完了済みのファイルの結果は出力先に保存されています。")
@@ -458,6 +520,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "エラー終了", f"処理が一部失敗またはキャンセルされました。\n{msg}")
 
     def closeEvent(self, event):
+        self.save_settings()
         if self.worker_thread and self.worker_thread.isRunning():
             reply = QMessageBox.question(
                 self, '確認', '処理中ですが終了しますか？',

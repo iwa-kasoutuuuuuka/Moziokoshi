@@ -1,21 +1,14 @@
 import os
 import subprocess
-import math
+
 import numpy as np
-from numba import njit, prange
 from utils.logger import logger
 
-@njit(parallel=True, fastmath=True)
-def fast_normalize_audio(raw_audio):
-    """
-    Numbaを使用してSIMD命令（AVX2等）レベルにコンパイルされる高速正規化関数。
-    """
-    n = len(raw_audio)
-    output = np.empty(n, dtype=np.float32)
-    inv_max = 1.0 / 32768.0
-    for i in prange(n):
-        output[i] = raw_audio[i] * inv_max
-    return output
+SAMPLE_RATE = 16000
+
+def normalize_int16(raw_audio):
+    """int16 PCM を [-1, 1) の float32 に変換する（NumPyのベクトル演算で十分高速）。"""
+    return raw_audio.astype(np.float32) / 32768.0
 
 def get_audio_duration(file_path, ffmpeg_path="ffmpeg"):
     """使用するffprobeでメディアの長さを取得します"""
@@ -54,7 +47,7 @@ def load_audio_to_numpy(file_path, ffmpeg_path="ffmpeg", sr=16000):
     """
     cmd = [
         ffmpeg_path,
-        "-v", "quiet",
+        "-v", "error",
         "-i", file_path,
         "-f", "s16le", # Signed 16-bit little-endian
         "-acodec", "pcm_s16le",
@@ -69,44 +62,65 @@ def load_audio_to_numpy(file_path, ffmpeg_path="ffmpeg", sr=16000):
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
     try:
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, startupinfo=startupinfo)
-        out, _ = process.communicate()
-        
-        # Convert buffer using Numba-accelerated function (C/Assembly level speed)
-        raw_int16 = np.frombuffer(out, dtype=np.int16)
-        audio = fast_normalize_audio(raw_int16)
-        return audio
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startupinfo)
+        out, err = process.communicate()
+        if process.returncode != 0:
+            logger.error(f"FFmpeg failed to decode audio (exit code {process.returncode}): "
+                         f"{err.decode('utf-8', 'replace').strip()[-500:]}")
+            return None
+        return normalize_int16(np.frombuffer(out, dtype=np.int16))
     except Exception as e:
         logger.error(f"Failed to load audio in-memory: {e}")
         return None
 
+def find_split_point(audio, target, search_sec=30, frame_sec=0.1, sr=SAMPLE_RATE, lower=0):
+    """target(サンプル位置)の手前 search_sec 秒の範囲で最も静かなフレームの中央を返す。
+    固定長で切ると単語の途中で分割され、境界付近の誤認識・欠落の原因になるため。
+    lower より前（＝前のチャンク）は探索しない。"""
+    frame = int(frame_sec * sr)
+    lo = max(lower, target - int(search_sec * sr))
+    region = audio[lo:target]
+    n_frames = len(region) // frame
+    if n_frames == 0:
+        return target
+    frames = region[:n_frames * frame].reshape(n_frames, frame)
+    energy = np.mean(frames * frames, axis=1)
+    best = int(np.argmin(energy))
+    return lo + best * frame + frame // 2
+
 def get_audio_chunks(file_path, ffmpeg_path, chunk_duration_sec=1200):
     """
     メモリ上で音声を分割し、NumPy配列のリストを返します。
+    分割位置は各チャンク末尾付近の無音（最も静かな箇所）に合わせます。
     """
     logger.info(f"Loading {file_path} into memory...")
     audio = load_audio_to_numpy(file_path, ffmpeg_path)
     if audio is None:
         return []
-        
-    sr = 16000
+    return split_audio(audio, chunk_duration_sec)
+
+def split_audio(audio, chunk_duration_sec=1200, sr=SAMPLE_RATE):
     samples_per_chunk = chunk_duration_sec * sr
     total_samples = len(audio)
-    
+
     chunks = []
-    num_chunks = math.ceil(total_samples / samples_per_chunk)
-    
-    for i in range(num_chunks):
-        start = i * samples_per_chunk
-        end = min((i + 1) * samples_per_chunk, total_samples)
-        chunk_data = audio[start:end]
-        
+    start = 0
+    while start < total_samples:
+        end = start + samples_per_chunk
+        if end >= total_samples:
+            end = total_samples
+        else:
+            # 極端に短いチャンクができないよう、探索はチャンクの後半に限定する
+            end = find_split_point(audio, end, sr=sr, lower=start + samples_per_chunk // 2)
+            if end <= start:
+                end = start + samples_per_chunk
         chunks.append({
-            "data": chunk_data,
+            "data": audio[start:end],
             "start_time": start / sr
         })
-        
-    logger.info(f"Audio loaded and split into {num_chunks} in-memory chunks.")
+        start = end
+
+    logger.info(f"Audio loaded and split into {len(chunks)} in-memory chunks.")
     return chunks
 
 def cleanup_chunks(chunks):

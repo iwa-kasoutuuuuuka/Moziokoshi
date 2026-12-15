@@ -8,6 +8,9 @@ import sys
 import types
 import importlib.util
 
+# テスト実行でアプリ本体の log.txt を汚さない（ファイル出力を無効化）
+os.environ.setdefault('MOZIOKOSHI_LOG_DIR', '')
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
@@ -15,6 +18,12 @@ if ROOT not in sys.path:
 
 class _Signal:
     def __init__(self, *args):
+        pass
+
+    def connect(self, *args):
+        pass
+
+    def emit(self, *args):
         pass
 
 

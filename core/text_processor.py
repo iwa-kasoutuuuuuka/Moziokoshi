@@ -1,5 +1,6 @@
 import os
 import re
+from functools import lru_cache
 
 # Trie木の終端マーカー。文字列キー('#'等)にすると本文中の同じ文字と衝突するため、専用オブジェクトを使う
 _END = object()
@@ -22,116 +23,57 @@ def load_filler_dict(app_dir):
                     fillers.append(word)
     return fillers
 
-from numba import njit
-import numpy as np
+# 長音「ー」を含むフィラー(えー、あのー、うーん等)は通常の単語にまず現れないため、どこにあっても除去する。
+# 含まないもの(まあ、なんか、ていうか等)は「まあまあ」「そんなんかな」のような単語の一部を誤って
+# 消さないよう、文頭・句読点や空白の直後・直前のフィラーの直後にある場合だけ除去する。
+_BOUNDARY_CHARS = frozenset('、。，．,.!?！？「」『』（）()…・ 　\t\n')
 
 
-@njit(cache=True)
-def _numba_trie_match(text_chars, trie_data, trie_is_end):
-    """
-    NumbaでJITコンパイルされたTrie木マッチング・エンジン。
-    C言語のポインタ遷移と同等の速度で動作します。
-    """
-    n = len(text_chars)
-    result_mask = np.ones(n, dtype=np.bool_)
-    
-    i = 0
-    while i < n:
-        state = 0
-        curr_i = i
-        temp_match_len = 0
-        
-        while curr_i < n:
-            char_code = text_chars[curr_i]
-            # シンプルな文字コードマッチング（ハッシュ計算なしのO(1)アクセス）
-            # trie_dataは [state, char_code] -> next_state の2D配列
-            if char_code < 0 or char_code >= trie_data.shape[1]: # 簡易的な制限
-                break
-            
-            next_state = trie_data[state, char_code]
-            if next_state == 0:
-                break
-            
-            state = next_state
-            curr_i += 1
-            if trie_is_end[state]:
-                temp_match_len = curr_i - i
-        
-        if temp_match_len > 0:
-            for k in range(i, i + temp_match_len):
-                result_mask[k] = False
-            i += temp_match_len
-        else:
-            i += 1
-            
-    return result_mask
+@lru_cache(maxsize=16)
+def _build_trie(pairs):
+    """(キー, 値) のタプル列から Trie 木を構築する。同じ辞書なら構築結果を再利用する。"""
+    trie = {}
+    for key, value in pairs:
+        if not key:
+            continue
+        node = trie
+        for char in key:
+            node = node.setdefault(char, {})
+        node[_END] = value
+    return trie
+
+
+def _filler_allowed(text, start, word, after_removed):
+    if 'ー' in word:
+        return True
+    at_boundary = start == 0 or after_removed or text[start - 1] in _BOUNDARY_CHARS
+    # 「まあまあ」のように同じ語が連続する場合は単語とみなして残す
+    repeated = text.startswith(word, start + len(word))
+    return at_boundary and not repeated
+
 
 def remove_fillers(text, fillers):
     if not fillers or not text:
         return text
-    
-    # 1. Build Array-based Trie (Pythonで構築し、Numbaへ渡す)
-    # 文字を Unicode ポイントに変換
-    all_chars = sorted(list(set("".join(fillers))))
-    char_map = {c: ord(c) for c in all_chars}
-    max_char = max(char_map.values()) if char_map else 0
-    
-    # 最大文字コードが大きすぎる場合はフォールバック
-    if max_char > 65535:
-        # 以前のトライ木実装（Python）を使用
-        return _remove_fillers_python(text, fillers)
-        
-    # [状態数, 文字コード範囲] の遷移テーブル
-    # 簡易的に状態数を計算
-    total_states = sum(len(f) for f in fillers) + 1
-    trie_data = np.zeros((total_states, max_char + 1), dtype=np.int32)
-    trie_is_end = np.zeros(total_states, dtype=np.bool_)
-    
-    next_free_state = 1
-    for filler in fillers:
-        state = 0
-        for char in filler:
-            c_code = ord(char)
-            if trie_data[state, c_code] == 0:
-                trie_data[state, c_code] = next_free_state
-                next_free_state += 1
-            state = trie_data[state, c_code]
-        trie_is_end[state] = True
-        
-    # 2. Match with Numba
-    text_arr = np.array([ord(c) for c in text], dtype=np.int32)
-    mask = _numba_trie_match(text_arr, trie_data, trie_is_end)
-    
-    # 3. Reconstruct string
-    result = []
-    for i, m in enumerate(mask):
-        if m:
-            result.append(text[i])
-            
-    return _cleanup_after_removal("".join(result))
 
-def _remove_fillers_python(text, fillers):
-    # フォールバック用（以前のトライ木実装）
-    trie = {}
-    for filler in fillers:
-        node = trie
-        for char in filler:
-            node = node.setdefault(char, {})
-        node[_END] = True
+    trie = _build_trie(tuple((f, f) for f in fillers))
     result = []
     i = 0
     n = len(text)
+    last_removed_end = -1
     while i < n:
         node = trie
         curr_i = i
-        temp_match_len = 0
+        match_len = 0
+        # 最長一致: 除去条件を満たす候補のうち最も長いものを採用する
         while curr_i < n and text[curr_i] in node:
             node = node[text[curr_i]]
             curr_i += 1
-            if _END in node:
-                temp_match_len = curr_i - i
-        if temp_match_len > 0:
-            i += temp_match_len
+            if _END in node and _filler_allowed(text, i, node[_END], i == last_removed_end):
+                match_len = curr_i - i
+        if match_len > 0:
+            i += match_len
+            last_removed_end = i
         else:
             result.append(text[i])
             i += 1
@@ -175,22 +117,9 @@ def replace_terms(text, replacement_dict):
     if not replacement_dict or not text:
         return text
         
-    # フィラー除去と同じTrieロジックを使用するが、マッチした際に置換を行う
-    # 簡略化のため、ここでは最長一致置換を実装
-    # (より高速にするには _numba_trie_match を拡張して ID を返すようにするが、
-    #  一般的な辞書サイズであれば Python での Trie 走査でも十分高速)
-    
-    fillers = list(replacement_dict.keys())
-    # 最長一致のために長い順にソート
-    fillers.sort(key=len, reverse=True)
-    
-    trie = {}
-    for filler in fillers:
-        node = trie
-        for char in filler:
-            node = node.setdefault(char, {})
-        node[_END] = replacement_dict[filler]
-        
+    # フィラー除去と同じTrie木で最長一致置換を行う
+    trie = _build_trie(tuple(replacement_dict.items()))
+
     result = []
     i = 0
     n = len(text)

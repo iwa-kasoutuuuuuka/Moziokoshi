@@ -33,7 +33,8 @@ if sys.platform == "win32":
         except Exception:
             pass
 
-from numba import njit
+import wave
+import numpy as np
 # import torch  <-- Remove this to save ~2GB in build
 from faster_whisper import WhisperModel
 from core.audio_utils import get_audio_chunks, cleanup_chunks
@@ -64,32 +65,50 @@ def get_gpu_info():
         
     return False, 0.0, False
 
-@njit(fastmath=True)
-def _format_time_numba(seconds):
-    """
-    時間計算をマシンコードで行う内部関数。
-    """
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    ms = int(round((seconds - int(seconds)) * 1000))
-    if ms >= 1000: # Rounding overflow
-        ms = 0
-        s += 1
-        if s >= 60:
-            s = 0
-            m += 1
-            if m >= 60:
-                m = 0
-                h += 1
-    return h, m, s, ms
-
 def format_timestamp(seconds: float, separator: str = ","):
-    """
-    Numbaで高速化された時間計算を利用した整形。
-    """
-    h, m, s, ms = _format_time_numba(seconds)
+    """秒数を HH:MM:SS,mmm 形式に整形する（ミリ秒で丸めてから分解するので繰り上がりも正しく扱える）。"""
+    total_ms = int(round(seconds * 1000))
+    h, rem = divmod(total_ms, 3600000)
+    m, rem = divmod(rem, 60000)
+    s, ms = divmod(rem, 1000)
     return f"{h:02d}:{m:02d}:{s:02d}{separator}{ms:03d}"
+
+def batch_size_for_vram(vram_gb):
+    """バッチ推論のバッチサイズをVRAM容量から決める。0 は通常（逐次）推論。"""
+    if vram_gb >= 12.0:
+        return 16
+    if vram_gb >= 8.0:
+        return 8
+    return 0
+
+def assign_speakers(segments, diarization_segments):
+    """各文字起こしセグメントに、時間の重なりが最大の話者ラベルを付与する。
+    重なりが無い場合は中心時刻が最も近い話者セグメントを使う。"""
+    aligned = []
+    for t_seg in segments:
+        t_start, t_end = t_seg['start'], t_seg['end']
+        best_speaker = "UNKNOWN"
+        max_overlap = 0.0
+        for d_seg in diarization_segments:
+            overlap = min(t_end, d_seg.end) - max(t_start, d_seg.start)
+            if overlap > max_overlap:
+                max_overlap = overlap
+                best_speaker = d_seg.speaker
+        if max_overlap == 0.0 and diarization_segments:
+            t_mid = (t_start + t_end) / 2.0
+            closest = min(diarization_segments, key=lambda s: abs((s.start + s.end) / 2.0 - t_mid))
+            best_speaker = closest.speaker
+        aligned.append({"start": t_start, "end": t_end, "text": f"[{best_speaker}] {t_seg['text']}"})
+    return aligned
+
+def write_wav_16k(path, audio):
+    """メモリ上の float32 音声 (16kHz モノラル) を 16bit WAV として書き出す。"""
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm.tobytes())
 
 def calc_progress(processed_sec, total_sec):
     """処理済み秒数から進捗(0-99%)を返す。100%は全処理(話者分離・出力)完了後に呼び出し側が設定する。"""
@@ -138,7 +157,11 @@ class Transcriber:
         if not has_local and not has_hf_cache:
             from core.downloader import setup_model
             logger.info(f"Model {self.mode} not found locally. Downloading...")
-            setup_model(self.mode)
+            if not setup_model(self.mode):
+                raise RuntimeError(
+                    f"モデル {self.mode} のダウンロードに失敗しました。ネットワーク接続を確認するか、"
+                    f"models/{self.mode} にモデルを配置してください。"
+                )
             
         device = "cuda" if self.use_gpu else "cpu"
         
@@ -190,12 +213,13 @@ class Transcriber:
             else:
                 raise
                 
-        # BatchedInferencePipeline の初期化 (ハイエンドGPU環境かつGPUモード時のみ)
+        # BatchedInferencePipeline の初期化 (VRAM 8GB以上のGPUモード時のみ。バッチサイズはVRAMに応じて調整)
         self.pipeline = None
-        if self.is_high_end_gpu and self.use_gpu:
+        self.batch_size = batch_size_for_vram(self.vram_gb) if self.use_gpu else 0
+        if self.batch_size:
             try:
                 from faster_whisper import BatchedInferencePipeline
-                logger.info("Initializing BatchedInferencePipeline for high-end GPU...")
+                logger.info(f"Initializing BatchedInferencePipeline (batch_size={self.batch_size})...")
                 self.pipeline = BatchedInferencePipeline(self.model)
             except Exception as e:
                 logger.warning(f"Failed to initialize BatchedInferencePipeline: {e}. Falling back to standard pipeline.")
@@ -272,37 +296,35 @@ class Transcriber:
         total_chunks = len(chunks)
         total_sec = sum(len(c['data']) for c in chunks) / 16000.0  # 16kHzモノラル
         last_pct = -1
-        
+        # lang='auto' の場合は最初のチャンクで言語を判定し、以降のチャンクもその言語に揃える
+        language = None if lang == 'auto' else lang
+
         try:
             for i, chunk in enumerate(chunks):
                 chunk_data = chunk['data']
                 time_offset = chunk['start_time']
-                
+
                 logger.info(f"Processing chunk {i+1}/{total_chunks}...")
-                
-                # トランスクライブ実行（1回のみ）
+
+                transcribe_kwargs = {
+                    "language": language,
+                    "beam_size": 5,
+                    "condition_on_previous_text": False,
+                    "vad_filter": True,  # 仕様: 無音区間でのハルシネーション防止のためVADを標準で有効化
+                    "vad_parameters": dict(min_silence_duration_ms=500),
+                }
                 if self.pipeline:
-                    transcribe_kwargs = {
-                        "language": lang,
-                        "beam_size": 5,
-                        "condition_on_previous_text": False,
-                        "vad_filter": True,  # 仕様: 無音区間でのハルシネーション防止のためVADを標準で有効化
-                        "vad_parameters": dict(min_silence_duration_ms=500),
-                        "batch_size": 16
-                    }
+                    transcribe_kwargs["batch_size"] = self.batch_size
                     segments, info = self.pipeline.transcribe(chunk_data, **transcribe_kwargs)
                 else:
-                    transcribe_kwargs = {
-                        "language": lang,
-                        "beam_size": 5,
-                        "condition_on_previous_text": False,
-                        "vad_filter": True,  # 仕様: 無音区間でのハルシネーション防止のためVADを標準で有効化
-                        "vad_parameters": dict(min_silence_duration_ms=500)
-                    }
                     if self.assistant_model and self._speculative_supported:
                         transcribe_kwargs["assistant_model"] = self.assistant_model
                     segments, info = self.model.transcribe(chunk_data, **transcribe_kwargs)
-                
+
+                if language is None and getattr(info, 'language', None):
+                    language = info.language
+                    logger.info(f"Detected language: {language} (probability {info.language_probability:.2f})")
+
                 for segment in segments:
                     # segments はジェネレータなので、ここで抜ければ以降の推論は実行されない
                     if cancel_check and cancel_check():
@@ -318,19 +340,20 @@ class Transcriber:
                         replacement_dict=rep_dict
                     )
                     
-                    adjusted_segment = {
-                        "start": segment.start + time_offset,
-                        "end": segment.end + time_offset,
-                        "text": text
-                    }
-                    all_segments.append(adjusted_segment)
-                    
-                    if segment_callback:
-                        segment_callback(text)
-                    
+                    seg_end = segment.end + time_offset
+                    # フィラー除去などで空になったセグメントは出力しない（空の字幕が残るのを防ぐ）
+                    if text and text.strip():
+                        all_segments.append({
+                            "start": segment.start + time_offset,
+                            "end": seg_end,
+                            "text": text
+                        })
+                        if segment_callback:
+                            segment_callback(text)
+
                     # セグメントの終了時刻から進捗を算出（値が変わったときだけ通知）
                     if progress_callback:
-                        pct = calc_progress(adjusted_segment["end"], total_sec)
+                        pct = calc_progress(seg_end, total_sec)
                         if pct != last_pct:
                             last_pct = pct
                             progress_callback(pct)
@@ -346,30 +369,13 @@ class Transcriber:
                 tmp_wav = None
                 try:
                     logger.info("Running Speaker Diarization...")
-                    import subprocess
                     import tempfile
                     from diarize import diarize
 
-                    # 一時WAVファイルを作成してFFmpegで抽出
+                    # 読み込み済みの音声を一時WAVに書き出す（FFmpegでの再デコードを省く）
                     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                         tmp_wav = tmp.name
-
-                    # 16kHz モノラルのWAV形式で音声を抽出
-                    cmd = [
-                        self.ffmpeg_path,
-                        "-y", "-v", "quiet",
-                        "-i", file_path,
-                        "-ar", "16000",
-                        "-ac", "1",
-                        tmp_wav
-                    ]
-                    
-                    startupinfo = None
-                    if os.name == 'nt':
-                        startupinfo = subprocess.STARTUPINFO()
-                        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                        
-                    subprocess.run(cmd, startupinfo=startupinfo, check=True)
+                    write_wav_16k(tmp_wav, np.concatenate([c['data'] for c in chunks]))
 
                     # 話者分離を実行
                     diarization_result = diarize(tmp_wav)
@@ -378,35 +384,7 @@ class Transcriber:
                     # 各文字起こしセグメントと話者分離セグメントを時間ベースでアライメント
                     if diarization_segments:
                         logger.info("Aligning speaker labels with transcription segments...")
-                        aligned_segments = []
-                        for t_seg in all_segments:
-                            t_start = t_seg['start']
-                            t_end = t_seg['end']
-                            
-                            best_speaker = "UNKNOWN"
-                            max_overlap = 0.0
-                            
-                            for d_seg in diarization_segments:
-                                overlap_start = max(t_start, d_seg.start)
-                                overlap_end = min(t_end, d_seg.end)
-                                overlap = max(0.0, overlap_end - overlap_start)
-                                
-                                if overlap > max_overlap:
-                                    max_overlap = overlap
-                                    best_speaker = d_seg.speaker
-                                    
-                            if max_overlap == 0.0 and len(diarization_segments) > 0:
-                                t_mid = (t_start + t_end) / 2.0
-                                closest_seg = min(diarization_segments, key=lambda s: abs(((s.start + s.end) / 2.0) - t_mid))
-                                best_speaker = closest_seg.speaker
-                                
-                            # 話者ラベルをテキストの先頭に付与
-                            aligned_segments.append({
-                                "start": t_start,
-                                "end": t_end,
-                                "text": f"[{best_speaker}] {t_seg['text']}"
-                            })
-                        all_segments = aligned_segments
+                        all_segments = assign_speakers(all_segments, diarization_segments)
                         logger.info("Speaker alignment completed.")
                     else:
                         logger.warning("No speakers detected during diarization. Skipping alignment.")
@@ -421,7 +399,8 @@ class Transcriber:
                             pass
 
             # 結果をエクスポート
-            self._export_results(file_path, output_dir, formats, lang, all_segments)
+            # ファイル名の言語サフィックスは自動判定時は判定結果を使う（判定できなければ "auto"）
+            self._export_results(file_path, output_dir, formats, language or lang, all_segments)
             logger.info(f"Completed transcription for: {file_path}")
             return True
             
