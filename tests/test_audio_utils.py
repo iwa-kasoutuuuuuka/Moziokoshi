@@ -1,13 +1,7 @@
 import numpy as np
-from core.audio_utils import find_split_point, normalize_int16, split_audio
+from core.audio_utils import find_split_point, split_audio
 
 SR = 16000
-
-
-def test_normalize_int16():
-    out = normalize_int16(np.array([0, 16384, -32768], dtype=np.int16))
-    assert out.dtype == np.float32
-    assert list(out) == [0.0, 0.5, -1.0]
 
 
 def test_split_point_moves_to_silence():

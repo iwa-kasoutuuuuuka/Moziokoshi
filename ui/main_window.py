@@ -7,9 +7,22 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import QThread, Signal, QSettings
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
-from core.transcriber import Transcriber, TranscriptionCancelled, get_gpu_info, is_speculative_supported
-from core.downloader import get_ffmpeg_path, get_app_dir
+from core.transcriber import Transcriber, TranscriptionCancelled, get_gpu_info, is_speculative_supported, load_backend
+from core.downloader import get_app_dir
 from utils.logger import logger, gui_log_signal
+
+class BackendPreloader(QThread):
+    """faster-whisper (CTranslate2) の読み込みには数秒かかるため、画面表示後にバックグラウンドで済ませておく。"""
+    ready_signal = Signal(bool, str)  # 推論支援に対応しているか, エラーメッセージ
+
+    def run(self):
+        try:
+            load_backend()
+            self.ready_signal.emit(is_speculative_supported(), "")
+        except Exception as e:
+            logger.error(f"Failed to load transcription backend: {e}", exc_info=True)
+            self.ready_signal.emit(False, str(e))
+
 
 class TranscriptionThread(QThread):
     progress_signal = Signal(int)
@@ -33,12 +46,11 @@ class TranscriptionThread(QThread):
     def run(self):
         try:
             app_dir = get_app_dir()
-            ffmpeg_path = get_ffmpeg_path()
             models_dir = os.path.join(app_dir, 'models')
             
             if self.transcriber is None:
                 self.log_signal.emit("Transcriber initialization...")
-                self.transcriber = Transcriber(self.mode, models_dir, app_dir, ffmpeg_path, enable_speculative=self.enable_speculative)
+                self.transcriber = Transcriber(self.mode, models_dir, app_dir, enable_speculative=self.enable_speculative)
             else:
                 self.log_signal.emit("Reusing loaded model.")
             transcriber = self.transcriber
@@ -141,6 +153,10 @@ class MainWindow(QMainWindow):
         self.setup_signals()
         self.load_settings()
         self.check_system()
+
+        self.preloader = BackendPreloader(self)
+        self.preloader.ready_signal.connect(self.on_backend_ready)
+        self.preloader.start()
 
     def init_ui(self):
         central_widget = QWidget()
@@ -353,30 +369,18 @@ class MainWindow(QMainWindow):
             
         self.lbl_gpu.setText(text)
 
+        logger.info("System check completed.")
+
+    def on_backend_ready(self, speculative_supported, error):
+        if error:
+            self.append_log(f"文字起こしエンジンの読み込みに失敗しました: {error}")
+            return
+        logger.info("Transcription backend loaded.")
         # 推論支援は faster-whisper 側が assistant_model に対応している場合のみ選択可能にする
-        if not is_speculative_supported():
+        if not speculative_supported:
             self.chk_speculative.setChecked(False)
             self.chk_speculative.setEnabled(False)
             self.chk_speculative.setToolTip("インストールされている faster-whisper が推論支援 (assistant_model) に未対応のため使用できません。")
-
-        # 2. FFmpeg / FFprobe Check
-        ffmpeg_path = get_ffmpeg_path()
-        ffprobe_path = ffmpeg_path.replace('ffmpeg.exe', 'ffprobe.exe')
-        
-        missing = []
-        if not os.path.isfile(ffmpeg_path):
-            missing.append("ffmpeg.exe")
-        if not os.path.isfile(ffprobe_path):
-            missing.append("ffprobe.exe")
-            
-        if missing:
-            msg = f"警告: {' と '.join(missing)} が見つかりません。\nパス: {os.path.dirname(ffmpeg_path)}\n\nアプリを正しく動作させるには、セットアップ用スクリプトを実行するか、ffmpegフォルダにこれらを配置してください。"
-            logger.error(msg)
-            QMessageBox.warning(self, "ツール欠損", msg)
-        else:
-            logger.info(f"FFmpeg/FFprobe found at: {os.path.dirname(ffmpeg_path)}")
-
-        logger.info("System check completed.")
 
     def append_log(self, msg):
         self.log_text.append(msg)
@@ -536,6 +540,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.save_settings()
+        # 読み込み途中のスレッドを破棄すると異常終了するため、完了を待つ
+        if self.preloader.isRunning():
+            self.preloader.wait()
         if self.worker_thread and self.worker_thread.isRunning():
             reply = QMessageBox.question(
                 self, '確認', '処理中ですが終了しますか？',

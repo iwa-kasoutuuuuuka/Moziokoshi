@@ -1,9 +1,18 @@
 import os
 import sys
 import gc
+import functools
+import wave
+import numpy as np
+from core.audio_utils import get_audio_chunks, cleanup_chunks
+from core.text_processor import process_text, load_filler_dict, load_replacement_dict
+from utils.logger import logger
 
-# Windows環境で nvidia-cublas-cu12 などの pip パッケージから DLL を読み込むための設定
-if sys.platform == "win32":
+
+def _setup_cuda_dlls():
+    """Windows環境で nvidia-cublas-cu12 などの pip パッケージから DLL を読み込むための設定。"""
+    if sys.platform != "win32":
+        return
     import site
     site_packages_dirs = site.getsitepackages()
     if hasattr(site, 'getusersitepackages'):
@@ -11,7 +20,7 @@ if sys.platform == "win32":
             site_packages_dirs.append(site.getusersitepackages())
         except Exception:
             pass
-            
+
     for sp_dir in site_packages_dirs:
         nvidia_dir = os.path.join(sp_dir, "nvidia")
         if os.path.exists(nvidia_dir):
@@ -33,13 +42,15 @@ if sys.platform == "win32":
         except Exception:
             pass
 
-import wave
-import numpy as np
-# import torch  <-- Remove this to save ~2GB in build
-from faster_whisper import WhisperModel
-from core.audio_utils import get_audio_chunks, cleanup_chunks
-from core.text_processor import process_text, load_filler_dict, load_replacement_dict
-from utils.logger import logger
+
+@functools.lru_cache(maxsize=None)
+def load_backend():
+    """faster-whisper (CTranslate2) を初回だけ読み込んで返す。
+    読み込みに数秒かかるため、モジュール読み込み時ではなく必要になった時点（またはバックグラウンド）で呼ぶ。"""
+    _setup_cuda_dlls()
+    import faster_whisper
+    return faster_whisper
+
 
 def get_gpu_info():
     """
@@ -164,7 +175,7 @@ def is_speculative_supported():
     """インストール済みの faster-whisper が transcribe(assistant_model=...) に対応しているか。"""
     try:
         import inspect
-        return 'assistant_model' in inspect.signature(WhisperModel.transcribe).parameters
+        return 'assistant_model' in inspect.signature(load_backend().WhisperModel.transcribe).parameters
     except Exception:
         return False
 
@@ -172,11 +183,10 @@ class TranscriptionCancelled(Exception):
     """ユーザー操作により文字起こしが中止されたことを示す。"""
 
 class Transcriber:
-    def __init__(self, mode, model_dir, app_dir, ffmpeg_path, enable_speculative=True):
+    def __init__(self, mode, model_dir, app_dir, enable_speculative=True):
         self.mode = mode # 'large-v3-turbo', 'large-v3', 'medium'
         self.model_dir = model_dir
         self.app_dir = app_dir
-        self.ffmpeg_path = ffmpeg_path
         self.enable_speculative = enable_speculative
         
         # Check GPU
@@ -208,6 +218,7 @@ class Transcriber:
                 )
             
         device = "cuda" if self.use_gpu else "cpu"
+        WhisperModel = load_backend().WhisperModel
         
         # CPUではfloat16が使用不可のためint8を使用
         if not self.use_gpu:
@@ -262,7 +273,7 @@ class Transcriber:
         self.batch_size = batch_size_for_vram(self.vram_gb) if self.use_gpu else 0
         if self.batch_size:
             try:
-                from faster_whisper import BatchedInferencePipeline
+                BatchedInferencePipeline = load_backend().BatchedInferencePipeline
                 logger.info(f"Initializing BatchedInferencePipeline (batch_size={self.batch_size})...")
                 self.pipeline = BatchedInferencePipeline(self.model)
             except Exception as e:
@@ -284,22 +295,6 @@ class Transcriber:
                     "Skipping assistant model to save VRAM. Upgrade faster-whisper to enable this feature."
                 )
             
-        # .wespeaker モデルの自動コピー処理（完全オフラインポータブル用）
-        try:
-            local_wespeaker_dir = os.path.join(self.model_dir, "wespeaker", "en")
-            local_wespeaker_model = os.path.join(local_wespeaker_dir, "model.onnx")
-            if os.path.exists(local_wespeaker_model):
-                from pathlib import Path
-                import shutil
-                target_wespeaker_dir = os.path.join(Path.home(), ".wespeaker", "en")
-                target_wespeaker_model = os.path.join(target_wespeaker_dir, "model.onnx")
-                if not os.path.exists(target_wespeaker_model):
-                    os.makedirs(target_wespeaker_dir, exist_ok=True)
-                    logger.info(f"Copying bundled WeSpeaker model to user directory: {target_wespeaker_model}")
-                    shutil.copy2(local_wespeaker_model, target_wespeaker_model)
-        except Exception as e:
-            logger.warning(f"Failed to auto-configure WeSpeaker model directory: {e}")
-            
         logger.info("Models loaded successfully.")
 
     def _resolve_model(self, name):
@@ -314,8 +309,7 @@ class Transcriber:
     def _get_fw_version():
         """faster-whisper のバージョン文字列を取得する。"""
         try:
-            import faster_whisper
-            return getattr(faster_whisper, '__version__', 'unknown')
+            return getattr(load_backend(), '__version__', 'unknown')
         except Exception:
             return 'unknown'
 
@@ -328,7 +322,7 @@ class Transcriber:
         if self.assistant_model and self._speculative_supported:
             logger.info("Speculative decoding is ENABLED.")
         
-        chunks = get_audio_chunks(file_path, self.ffmpeg_path)
+        chunks = get_audio_chunks(file_path)
         if not chunks:
             logger.error("No valid audio found in the file.")
             return False
@@ -424,9 +418,9 @@ class Transcriber:
                 try:
                     logger.info("Running Speaker Diarization...")
                     import tempfile
-                    from diarize import diarize
+                    from core.diarization import diarize_wav
 
-                    # 読み込み済みの音声を一時WAVに書き出す（FFmpegでの再デコードを省く）
+                    # 読み込み済みの音声を一時WAVに書き出す（再デコードを省く）
                     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                         tmp_wav = tmp.name
                     write_wav_16k(tmp_wav, np.concatenate([c['data'] for c in chunks]))
@@ -434,9 +428,7 @@ class Transcriber:
                     # 話者分離を実行
                     if num_speakers:
                         logger.info(f"Diarization with fixed speaker count: {num_speakers}")
-                        diarization_result = diarize(tmp_wav, num_speakers=num_speakers)
-                    else:
-                        diarization_result = diarize(tmp_wav)
+                    diarization_result = diarize_wav(tmp_wav, num_speakers=num_speakers, model_dir=self.model_dir)
                     diarization_segments = diarization_result.segments
 
                     # 各文字起こしセグメントと話者分離セグメントを時間ベースでアライメント
@@ -449,7 +441,7 @@ class Transcriber:
                 except Exception as diarize_err:
                     logger.error(f"Speaker Diarization failed: {diarize_err}", exc_info=True)
                 finally:
-                    # 一時ファイルを削除 (FFmpegや話者分離が失敗した場合も残さない)
+                    # 一時ファイルを削除 (話者分離が失敗した場合も残さない)
                     if tmp_wav:
                         try:
                             os.unlink(tmp_wav)

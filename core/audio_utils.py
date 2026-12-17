@@ -1,76 +1,16 @@
-import os
-import subprocess
-
 import numpy as np
 from utils.logger import logger
 
 SAMPLE_RATE = 16000
 
-def normalize_int16(raw_audio):
-    """int16 PCM を [-1, 1) の float32 に変換する（NumPyのベクトル演算で十分高速）。"""
-    return raw_audio.astype(np.float32) / 32768.0
-
-def get_audio_duration(file_path, ffmpeg_path="ffmpeg"):
-    """使用するffprobeでメディアの長さを取得します"""
-    if ffmpeg_path.lower().endswith('ffmpeg.exe'):
-        ffprobe_path = ffmpeg_path[:-10] + 'ffprobe.exe'
-    elif ffmpeg_path.lower().endswith('ffmpeg'):
-        if os.path.isfile(ffmpeg_path):
-            ffprobe_path = ffmpeg_path[:-6] + 'ffprobe'
-        else:
-            ffprobe_path = 'ffprobe'
-    else:
-        ffprobe_path = 'ffprobe'
-
-    if not os.path.isfile(ffprobe_path):
-        ffprobe_path = 'ffprobe'
-
-    cmd = [
-        ffprobe_path, 
-        "-v", "error", 
-        "-show_entries", "format=duration", 
-        "-of", "default=noprint_wrappers=1:nokey=1", 
-        file_path
-    ]
-    
+def load_audio_to_numpy(file_path, sr=SAMPLE_RATE):
+    """音声・動画ファイルをデコードし、16kHzモノラルの float32 配列としてメモリ上に読み込む。
+    PyAV (faster-whisper に同梱の FFmpeg ライブラリ) を使うため、外部の ffmpeg.exe は不要。"""
     try:
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-        return float(result.stdout.strip())
+        from faster_whisper.audio import decode_audio
+        return decode_audio(file_path, sampling_rate=sr)
     except Exception as e:
-        logger.error(f"Failed to get duration: {e}")
-        return 0.0
-
-def load_audio_to_numpy(file_path, ffmpeg_path="ffmpeg", sr=16000):
-    """
-    FFmpegのパイプを利用して、音声をメモリ上のNumPy配列として直接読み込みます。
-    ディスクへの一時書き出しが発生しないため高速です。
-    """
-    cmd = [
-        ffmpeg_path,
-        "-v", "error",
-        "-i", file_path,
-        "-f", "s16le", # Signed 16-bit little-endian
-        "-acodec", "pcm_s16le",
-        "-ar", str(sr),
-        "-ac", "1",
-        "-" # Output to stdout
-    ]
-    
-    startupinfo = None
-    if os.name == 'nt':
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-
-    try:
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startupinfo)
-        out, err = process.communicate()
-        if process.returncode != 0:
-            logger.error(f"FFmpeg failed to decode audio (exit code {process.returncode}): "
-                         f"{err.decode('utf-8', 'replace').strip()[-500:]}")
-            return None
-        return normalize_int16(np.frombuffer(out, dtype=np.int16))
-    except Exception as e:
-        logger.error(f"Failed to load audio in-memory: {e}")
+        logger.error(f"Failed to decode audio: {e}")
         return None
 
 def find_split_point(audio, target, search_sec=30, frame_sec=0.1, sr=SAMPLE_RATE, lower=0):
@@ -88,14 +28,14 @@ def find_split_point(audio, target, search_sec=30, frame_sec=0.1, sr=SAMPLE_RATE
     best = int(np.argmin(energy))
     return lo + best * frame + frame // 2
 
-def get_audio_chunks(file_path, ffmpeg_path, chunk_duration_sec=1200):
+def get_audio_chunks(file_path, chunk_duration_sec=1200):
     """
     メモリ上で音声を分割し、NumPy配列のリストを返します。
     分割位置は各チャンク末尾付近の無音（最も静かな箇所）に合わせます。
     """
     logger.info(f"Loading {file_path} into memory...")
-    audio = load_audio_to_numpy(file_path, ffmpeg_path)
-    if audio is None:
+    audio = load_audio_to_numpy(file_path)
+    if audio is None or len(audio) == 0:
         return []
     return split_audio(audio, chunk_duration_sec)
 

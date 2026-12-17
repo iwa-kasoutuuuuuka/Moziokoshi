@@ -98,11 +98,11 @@ class TestCancel:
     def transcriber(self, tmp_path, monkeypatch):
         import core.transcriber as mod
         monkeypatch.setattr(mod, 'get_audio_chunks',
-                            lambda path, ffmpeg: [{'data': [0.0] * 48000, 'start_time': 0.0}])
+                            lambda path: [{'data': [0.0] * 48000, 'start_time': 0.0}])
         t = Transcriber.__new__(Transcriber)
         t.model, t.pipeline, t.assistant_model = _FakeModel(), None, None
         t._speculative_supported = False
-        t.app_dir, t.ffmpeg_path = str(tmp_path), 'ffmpeg'
+        t.app_dir = str(tmp_path)
         return t
 
     def test_runs_to_completion_without_cancel(self, transcriber, tmp_path):
@@ -128,12 +128,12 @@ class TestEmptySegments:
             def transcribe(self, audio, **kwargs):
                 return iter([_Seg(0, 1, 'えーっと'), _Seg(1, 2, '今日は')]), None
 
-        monkeypatch.setattr(mod, 'get_audio_chunks', lambda path, ffmpeg: [{'data': [0.0] * 32000, 'start_time': 0.0}])
+        monkeypatch.setattr(mod, 'get_audio_chunks', lambda path: [{'data': [0.0] * 32000, 'start_time': 0.0}])
         (tmp_path / 'filler_dict.txt').write_text('えーっと' + chr(10), encoding='utf-8')
         t = Transcriber.__new__(Transcriber)
         t.model, t.pipeline, t.assistant_model = Model(), None, None
         t._speculative_supported = False
-        t.app_dir, t.ffmpeg_path = str(tmp_path), 'ffmpeg'
+        t.app_dir = str(tmp_path)
         out = tmp_path / 'out'
         out.mkdir()
         assert t.transcribe_file('a.wav', str(out), ['srt'], enable_filler=True, enable_replace=False)
@@ -193,12 +193,12 @@ class TestAutoLanguage:
                 self.languages.append(kwargs['language'])
                 return iter([_Seg(0, 1, 'hello')]), Info()
 
-        monkeypatch.setattr(mod, 'get_audio_chunks', lambda path, ffmpeg: [
+        monkeypatch.setattr(mod, 'get_audio_chunks', lambda path: [
             {'data': [0.0] * 16000, 'start_time': 0.0}, {'data': [0.0] * 16000, 'start_time': 1.0}])
         t = Transcriber.__new__(Transcriber)
         t.model, t.pipeline, t.assistant_model = Model(), None, None
         t._speculative_supported = False
-        t.app_dir, t.ffmpeg_path = str(tmp_path), 'ffmpeg'
+        t.app_dir = str(tmp_path)
         assert t.transcribe_file('a.wav', str(tmp_path), ['txt'], lang='auto', enable_replace=False)
         assert os.listdir(tmp_path) == ['a_en.txt']
         # 2つ目のチャンクは1つ目で判定した言語に揃える

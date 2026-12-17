@@ -2,22 +2,15 @@ import os
 import sys
 import subprocess
 import shutil
-from pathlib import Path
 
 def build():
     print("Starting optimized build process for MoziOkoshi Pro...")
     app_dir = os.path.dirname(os.path.abspath(__file__))
     
-    # Ensure dependencies like ffmpeg and models exist first
-    ffmpeg_dir = os.path.join(app_dir, 'ffmpeg')
+    # Ensure models exist first
     models_dir = os.path.join(app_dir, 'models')
     filler_dict = os.path.join(app_dir, 'filler_dict.txt')
     
-    if not os.path.exists(ffmpeg_dir):
-        print("Warning: ffmpeg folder not found. Downloading via core.downloader...")
-        from core.downloader import setup_ffmpeg
-        setup_ffmpeg()
-        
     # Ensure necessary models are present
     from core.downloader import setup_model
     def has_model(name):
@@ -30,20 +23,21 @@ def build():
             print(f"Model {name} not found. Downloading...")
             setup_model(name)
         
-    # Ensure WeSpeaker model is present
-    wespeaker_cache = os.path.join(Path.home(), ".wespeaker", "en", "model.onnx")
-    if not os.path.exists(wespeaker_cache):
-        print("WeSpeaker model not found. Downloading...")
-        try:
-            import wespeakerruntime as wespeaker_rt
-            _ = wespeaker_rt.Speaker(lang="en")
-        except Exception as e:
-            print(f"Warning: Failed to pre-download WeSpeaker model: {e}")
+    # Ensure WeSpeaker model is present (話者分離用。models/wespeaker/en/model.onnx として同梱する)
+    try:
+        from core.diarization import find_wespeaker_model
+        wespeaker_model = find_wespeaker_model(models_dir)
+    except Exception as e:
+        wespeaker_model = None
+        print(f"Warning: Failed to prepare WeSpeaker model: {e}")
         
     # Pyinstaller command
     # We explicitly exclude heavy libraries to keep the build size small.
     # 注意: sklearn / scipy は話者分離 (diarize.clustering) が import するため除外しないこと。
     # 除外するとEXE版で話者分離が ModuleNotFoundError になり、話者タグが付かなくなる。
+    # torch / torchaudio は diarize の依存として入るが、発話検出と話者特徴量は core/diarization.py で
+    # ONNX 実装に置き換えているため実行時には不要。同梱すると数百MB増え、起動も遅くなるので除外する。
+    # 音声のデコードは PyAV (faster-whisper の依存) で行うため ffmpeg.exe も同梱しない。
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
@@ -57,8 +51,14 @@ def build():
         "--collect-data", "faster_whisper",
         "--collect-data", "ctranslate2",
         "--collect-all", "diarize",
-        "--collect-all", "wespeakerruntime",
-        "--collect-data", "silero_vad",
+        "--hidden-import", "onnxruntime",
+        "--hidden-import", "soundfile",
+        "--exclude-module", "torch",
+        "--exclude-module", "torchaudio",
+        "--exclude-module", "torchvision",
+        "--exclude-module", "silero_vad",
+        "--exclude-module", "wespeakerruntime",
+        "--exclude-module", "kaldiio",
         "--exclude-module", "matplotlib",
         "--exclude-module", "cv2",
         "--exclude-module", "pandas",
@@ -74,13 +74,10 @@ def build():
     # Post build step: Selective copying of assets
     dist_dir = os.path.join(app_dir, 'dist', 'MoziOkoshi')
     
-    # 1. Copy FFmpeg
-    if os.path.exists(ffmpeg_dir):
-        print("Copying FFmpeg...")
-        dest_ffmpeg = os.path.join(dist_dir, 'ffmpeg')
-        if os.path.exists(dest_ffmpeg):
-            shutil.rmtree(dest_ffmpeg)
-        shutil.copytree(ffmpeg_dir, dest_ffmpeg)
+    # 1. 以前のビルドで同梱していた FFmpeg を削除（PyAV でデコードするため不要）
+    old_ffmpeg = os.path.join(dist_dir, 'ffmpeg')
+    if os.path.exists(old_ffmpeg):
+        shutil.rmtree(old_ffmpeg)
             
     # 2. Selective Copy Models (only actual model files, no HF cache)
     if os.path.exists(models_dir):
@@ -109,16 +106,13 @@ def build():
                 shutil.rmtree(os.path.join(dest_models, d))
 
         # Copy WeSpeaker model (for offline diarization)
-        try:
-            wespeaker_cache = os.path.join(Path.home(), ".wespeaker")
-            if os.path.exists(wespeaker_cache):
-                print("Copying WeSpeaker models...")
-                dest_wespeaker = os.path.join(dest_models, "wespeaker")
-                if os.path.exists(dest_wespeaker):
-                    shutil.rmtree(dest_wespeaker)
-                shutil.copytree(wespeaker_cache, dest_wespeaker)
-        except Exception as e:
-            print(f"Warning: Failed to copy WeSpeaker models: {e}")
+        if wespeaker_model:
+            print("Copying WeSpeaker model...")
+            dest_wespeaker = os.path.join(dest_models, "wespeaker", "en")
+            os.makedirs(dest_wespeaker, exist_ok=True)
+            dst = os.path.join(dest_wespeaker, "model.onnx")
+            if os.path.abspath(wespeaker_model) != os.path.abspath(dst):
+                shutil.copy2(wespeaker_model, dst)
                     
     # 3. Copy specifications document
     spec_file = os.path.join(app_dir, '仕様書.md')
@@ -161,7 +155,7 @@ def build():
 
     print("\nBuild finished successfully!")
     print(f"Check the distribution folder: {dist_dir}")
-    print("Target size should be significantly smaller (approx 5-6GB).")
+    print("")
 
 if __name__ == "__main__":
     build()

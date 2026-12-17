@@ -4,10 +4,10 @@ PySide6==6.11.0
 faster-whisper==1.2.1
 ctranslate2==4.7.1
 numpy==1.26.4
-requests==2.33.1
 tqdm==4.67.3
 pyinstaller==6.19.0
-# 話者分離 (diarize が torch / scikit-learn / scipy / wespeakerruntime / onnxruntime を使用)
+# 話者分離。diarize の依存として torch / torchaudio / wespeakerruntime も入るが、
+# 実行時は core/diarization.py の ONNX 実装を使うため不要（build.py で同梱対象から除外している）
 diarize==0.1.2
 torch==2.6.0
 torchaudio==2.6.0
@@ -16,5 +16,6 @@ scipy==1.15.3
 wespeakerruntime==1.0.1
 onnxruntime==1.23.2
 pydantic==2.13.4
+soundfile==0.14.0
 # テスト
 pytest
